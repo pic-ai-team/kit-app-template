@@ -215,9 +215,9 @@ class CCTVCapture:
             rp_resource = ldr_aov["texture"]["rp_resource"]
             frame_info = self._hydra_texture.get_frame_info(result_handle)
 
-            # Use omni.renderer_capture to read pixels from the GPU
-            import omni.renderer_capture
-            renderer = omni.renderer_capture.acquire_renderer_capture_interface()
+            # Use omni.kit.renderer_capture to read pixels from the GPU
+            import omni.kit.renderer_capture
+            renderer = omni.kit.renderer_capture.acquire_renderer_capture_interface()
 
             # Capture the reference to future before the callback scope
             capture_future = future

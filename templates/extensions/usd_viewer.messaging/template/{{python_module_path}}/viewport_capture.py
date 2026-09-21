@@ -274,10 +274,10 @@ class ViewportCapture:
     async def _capture_via_renderer(self, width: int, height: int) -> Optional[str]:
         """Alternative capture method using renderer directly (fallback)"""
         try:
-            import omni.renderer_capture
+            import omni.kit.renderer_capture as omni_renderer_capture
 
             # Get the capture interface
-            capture = omni.renderer_capture.acquire_renderer_capture_interface()
+            capture = omni_renderer_capture.acquire_renderer_capture_interface()
 
             # Create a future to wait for capture completion
             loop = asyncio.get_event_loop()

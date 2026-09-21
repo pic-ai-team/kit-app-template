@@ -380,7 +380,7 @@ class CameraNavigation:
         try:
             import math
             import omni.usd
-            from pxr import UsdGeom, Gf
+            from pxr import UsdGeom, Gf, Usd
 
             stage = omni.usd.get_context().get_stage()
             if not stage:
@@ -433,7 +433,8 @@ class CameraNavigation:
                 carb.log_info("[CameraNavigation] Rebuilding xform ops from world transform")
 
                 # Capture world transform BEFORE clearing any ops
-                world_xform = xformable.ComputeLocalToWorldTransform(0)
+                # Pass Usd.TimeCode.Default() instead of 0 to avoid type errors in newer USD
+                world_xform = xformable.ComputeLocalToWorldTransform(Usd.TimeCode.Default())
                 t = world_xform.ExtractTranslation()
 
                 # Decompose rotation matrix → Euler XYZ degrees
@@ -772,7 +773,8 @@ class CameraNavigation:
             )
             rotate_op.Set(new_rot)
 
-            await asyncio.sleep(1 / 60)
+            import omni.kit.app
+            await omni.kit.app.get_app().next_update_async()
         
         # Snap to exact target at the end to prevent micro-drifts
         translate_op.Set(Gf.Vec3d(*p2["location"]))

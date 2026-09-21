@@ -161,8 +161,8 @@ class RobotCamera:
             rp_resource = ldr_aov["texture"]["rp_resource"]
             frame_info = self._hydra_texture.get_frame_info(result_handle)
 
-            import omni.renderer_capture
-            renderer = omni.renderer_capture.acquire_renderer_capture_interface()
+            import omni.kit.renderer_capture
+            renderer = omni.kit.renderer_capture.acquire_renderer_capture_interface()
 
             capture_future = future
 
@@ -439,15 +439,45 @@ class RobotCamera:
         """Return latest streamed frame for optional local preview endpoints."""
         return self._last_stream_frame_b64
 
+    async def _wait_for_stage_settle(self, settle_frames: int = 60) -> None:
+        """
+        Wait a number of app-update ticks before the offscreen HydraTexture
+        (a second concurrent render product) is created for the first time.
+
+        Creating it immediately after stage-open — while the main stage is
+        still finishing scene composition/BVH build, especially on large
+        USD stages with many prim instances — has been observed to crash
+        rtx.hydra (an internal hash-table rehash race between render
+        tasks). Giving the stage a couple seconds to settle first avoids
+        the timing window that triggers it.
+        """
+        try:
+            import omni.kit.app
+
+            app = omni.kit.app.get_app()
+            for _ in range(settle_frames):
+                if not self._stream_running:
+                    return
+                await app.next_update_async()
+        except Exception as e:
+            carb.log_warn(f"[RobotCamera] stage-settle wait failed, falling back to fixed delay: {e}")
+            await asyncio.sleep(2.0)
+
     async def _run_backend_stream_loop(self) -> None:
         """Capture/push loop designed to avoid queue buildup and render contention."""
         interval = 1.0 / self._stream_fps
+
+        first_time_setup = self._hydra_texture is None
 
         # capture_frame() creates the hydra texture one time
         if self._hydra_texture is not None and self._hydra_size != (self._stream_width, self._stream_height):
             self._recreate_hydra_texture(self._stream_width, self._stream_height)
         else:
             self._hydra_size = (self._stream_width, self._stream_height)
+
+        if first_time_setup:
+            carb.log_info("[RobotCamera] Waiting for stage to settle before creating offscreen render product")
+            await self._wait_for_stage_settle()
 
         while self._stream_running:
             tick_start = time.time()

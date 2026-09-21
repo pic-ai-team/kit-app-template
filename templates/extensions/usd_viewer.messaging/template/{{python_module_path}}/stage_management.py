@@ -31,6 +31,11 @@ class StageManager:
         self._camera_attrs = {}
         self._subscriptions = []
 
+        # Cache the message bus stream once — get_message_bus_event_stream()
+        # is deprecated and logs on every call, so avoid re-fetching it from
+        # the per-frame _on_app_update pump or any handler.
+        self._message_bus = omni.kit.app.get_app().get_message_bus_event_stream()
+
         # -- register outgoing events/messages
         outgoing = [
             # notify when user selects something in the viewport.
@@ -60,8 +65,7 @@ class StageManager:
 
         for event_type, handler in incoming.items():
             self._subscriptions.append(
-                omni.kit.app.get_app().get_message_bus_event_stream().
-                create_subscription_to_pop_by_type(
+                self._message_bus.create_subscription_to_pop_by_type(
                     carb.events.type_from_string(event_type), handler
                 )
             )
@@ -71,6 +75,29 @@ class StageManager:
         self._subscriptions.append(
             event_stream.create_subscription_to_pop(self._on_stage_event)
         )
+
+        # -- pump the classic message bus once per frame, from outside any
+        # of its own handlers. The messaging extensions in this app (this
+        # one, plus stage_loading.py) only *dispatch* onto
+        # get_message_bus_event_stream(); something has to *pump* it for
+        # queued messages to actually reach the client. Previously each
+        # handler called message_bus.pump() itself, but pumping from
+        # inside a handler that is itself invoked by a pump is reentrant:
+        # a backlog of queued requests (e.g. one getChildrenRequest per
+        # prim on a large stage) caused unbounded nested pump() calls and
+        # crashed the process (native stack overflow). Draining the queue
+        # exactly once per app update tick, from a handler that is never
+        # itself invoked via pump(), avoids the reentrancy while still
+        # keeping messages flowing.
+        self._subscriptions.append(
+            omni.kit.app.get_app().get_update_event_stream().create_subscription_to_pop(
+                self._on_app_update
+            )
+        )
+
+    def _on_app_update(self, event: carb.events.IEvent) -> None:
+        """Drain the classic message bus once per frame (see comment above)."""
+        self._message_bus.pump()
 
     def get_children(self, prim_path, filters=None):
         """
@@ -129,7 +156,7 @@ class StageManager:
             carb.log_info(
                 "Received message to return list of a prim\'s children"
             )
-            message_bus = omni.kit.app.get_app().get_message_bus_event_stream()
+            message_bus = self._message_bus
             event_type = carb.events.type_from_string("getChildrenResponse")
             prim_path = event.payload["prim_path"]
             children = self.get_children(
@@ -149,7 +176,6 @@ class StageManager:
                     "is_last_chunk": chunk_index == total_chunks - 1,
                 }
                 message_bus.dispatch(event_type, payload=payload)
-                message_bus.pump()
 
     def _on_select_prims(self, event: carb.events.IEvent) -> None:
         """
@@ -189,15 +215,13 @@ class StageManager:
             if self._is_external_update:
                 self._is_external_update = False
             else:
-                message_bus = omni.kit.app.get_app()\
-                    .get_message_bus_event_stream()
+                message_bus = self._message_bus
                 event_type = carb.events.type_from_string(
                     "stageSelectionChanged"
                 )
                 payload = {"prims": omni.usd.get_context().get_selection().
                            get_selected_prim_paths()}
                 message_bus.dispatch(event_type, payload=payload)
-                message_bus.pump()
                 carb.log_info(f"Selection changed: Path to USD prims currently selected = {omni.usd.get_context().get_selection().get_selected_prim_paths()}")
 
         elif event.type == int(omni.usd.StageEventType.OPENED):
@@ -246,10 +270,9 @@ class StageManager:
                 payload = {"result": "error", "error": str(e)}
             else:
                 payload = {"result": "success", "error": ""}
-            message_bus = omni.kit.app.get_app().get_message_bus_event_stream()
+            message_bus = self._message_bus
             event_type = carb.events.type_from_string("resetStageResponse")
             message_bus.dispatch(event_type, payload=payload)
-            message_bus.pump()
 
     def _on_make_pickable(self, event: carb.events.IEvent):
         """
@@ -260,7 +283,7 @@ class StageManager:
         current success status.
         """
         if event.type == carb.events.type_from_string("makePrimsPickable"):
-            message_bus = omni.kit.app.get_app().get_message_bus_event_stream()
+            message_bus = self._message_bus
             event_type = carb.events.type_from_string(
                 "makePrimsPickableResponse"
             )
@@ -277,7 +300,6 @@ class StageManager:
             else:
                 payload = {"result": "success", "error": ""}
             message_bus.dispatch(event_type, payload=payload)
-            message_bus.pump()
 
     def on_shutdown(self):
         """This is called every time the extension is deactivated. It is used
