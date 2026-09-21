@@ -119,7 +119,7 @@ class RobotController:
 
 
         # Nav mesh (not yet initialized, since requires stage geometry to build.)
-        self._nav_mesh = get_robot_nav_mesh(cell_size=10.0, robot_radius=50.0)
+        self._nav_mesh = get_robot_nav_mesh(cell_size=0.10, robot_radius=0.50)
 
         # Drive controller
         self._drive = get_robot_drive_controller(robot_prim_path=self.config.get("robot_prim_path", ROBOT_PRIM_PATH),
@@ -156,7 +156,7 @@ class RobotController:
         Returns grid info dict.
         """
         if self._nav_mesh is None:
-            self._nav_mesh = get_robot_nav_mesh(cell_size=10.0, robot_radius=50.0)
+            self._nav_mesh = get_robot_nav_mesh(cell_size=0.10, robot_radius=0.50)
 
         ok = self._nav_mesh.build_from_stage()
         info = self._nav_mesh.get_grid_info()
@@ -242,12 +242,12 @@ class RobotController:
     # Direct input navigation
     # ------------------------------------------------------------------
 
-    def move_forward(self, distance: float = 50.0) -> Dict[str, Any]:
+    def move_forward(self, distance: float = 0.50) -> Dict[str, Any]:
         self._ensure_initialized()
         self._drive.move_forward(distance)
         return {"ok": True, "command": "forward", "distance": distance}
 
-    def move_backward(self, distance: float = 50.0) -> Dict[str, Any]:
+    def move_backward(self, distance: float = 0.50) -> Dict[str, Any]:
         self._ensure_initialized()
         self._drive.move_backward(distance)
         return {"ok": True, "command": "backward", "distance": distance}

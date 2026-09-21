@@ -30,7 +30,7 @@ from .robot_nav_mesh import RobotNavMesh, get_robot_nav_mesh
 # ---------------------------------------------------------------------------
 
 # Movement speeds (scene units per second / degrees per second)
-ROBOT_MOVE_SPEED = 150.0   # cm/s
+ROBOT_MOVE_SPEED = 1.5     # m/s
 ROBOT_TURN_SPEED = 90.0    # deg/s
 
 # Per-tick step sizes at 60 FPS (used as fallback when dt is unavailable)
@@ -129,12 +129,12 @@ class RobotDriveController:
             if pos:
                 self._on_status(pos[0], pos[1], pos[2], pos[3], "idle")
 
-    def move_forward(self, distance: float = 50.0) -> None:
+    def move_forward(self, distance: float = 0.50) -> None:
         """Queue a forward movement of *distance* scene units."""
         self._command_queue.append({"type": "move", "distance": abs(distance), "direction": 1})
         carb.log_info(f"[RobotDrive] Queued forward {distance}")
 
-    def move_backward(self, distance: float = 50.0) -> None:
+    def move_backward(self, distance: float = 0.50) -> None:
         """Queue a backward movement of *distance* scene units."""
         self._command_queue.append({"type": "move", "distance": abs(distance), "direction": -1})
         carb.log_info(f"[RobotDrive] Queued backward {distance}")
@@ -178,7 +178,7 @@ class RobotDriveController:
         # If already at target, skip pathfinding (avoids random atan2 from
         # near-zero deltas that would cause spurious rotations).
         dist_to_target = math.sqrt((x - cur_x) ** 2 + (y - cur_y) ** 2)
-        if dist_to_target < 5.0:
+        if dist_to_target < 0.05:
             if target_yaw is not None:
                 final_turn = self._shortest_angle(cur_yaw, target_yaw)
                 if abs(final_turn) > 1.0:
@@ -189,7 +189,7 @@ class RobotDriveController:
 
         # Lazy-init nav mesh
         if self._nav_mesh is None:  
-            self._nav_mesh = get_robot_nav_mesh(cell_size=10.0, robot_radius=50.0)
+            self._nav_mesh = get_robot_nav_mesh(cell_size=0.10, robot_radius=0.50)
         if not self._nav_mesh.is_built:
             carb.log_warn("[RobotDrive] Nav mesh not built — driving direct")
             self._queue_direct_drive(cur_x, cur_y, cur_yaw, x, y, target_yaw)
@@ -211,7 +211,7 @@ class RobotDriveController:
             dx = wx - prev_x
             dy = wy - prev_y
             dist = math.sqrt(dx * dx + dy * dy)
-            if dist < 1.0:
+            if dist < 0.01:
                 continue
 
             # atan2 gives angle-from-+X which matches the robot model convention
@@ -249,7 +249,7 @@ class RobotDriveController:
         dx = tx - cx
         dy = ty - cy
         dist = math.sqrt(dx * dx + dy * dy)
-        if dist < 1.0:
+        if dist < 0.01:
             return
         # atan2 gives angle-from-+X which matches the robot model convention
         desired_yaw = math.degrees(math.atan2(dy, dx))

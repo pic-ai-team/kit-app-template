@@ -42,19 +42,18 @@ _MAX_INCIDENTS = 5
 # Default fire appearance / physics parameters — tune these to taste
 # ---------------------------------------------------------------------------
 _FIRE_CFG = {
-    # Emitter sphere — these are the primary parameters for fire appearance
-    "emitter_radius":            15.0,
-    "emitter_temperature":       8.0,    # High temp for bright fire colors
-    "emitter_fuel":              3.0,    # Enough fuel for sustained combustion
-    "emitter_smoke":             0.0,    # No direct smoke injection (combustion generates it)
-    "emitter_couple_temp":       5.0,    # Fast heat injection into grid
-    "emitter_couple_fuel":       2.0,    # Fast fuel injection
-    "emitter_couple_smoke":      8.0,
-    "emitter_velocity_up":       80.0,
-    "emitter_couple_velocity":   8.0,
+    "emitter_radius":            0.3,   # 15 cm wide
+    "emitter_temperature":       10.0,   # Higher temp = brighter HDR fire colors
+    "emitter_fuel":              4.0,    # More fuel = taller, sustained flames
+    "emitter_smoke":             2.5,    # Forcefully inject thick smoke (was 0.0)
+    "emitter_couple_temp":       5.0,
+    "emitter_couple_fuel":       3.0,
+    "emitter_couple_smoke":      10.0,   # Aggressively push smoke into the voxel grid
+    "emitter_velocity_up":       0.8,    # 0.8 m/s updraft (helps smoke rise naturally)
+    "emitter_couple_velocity":   0.08,
     "emitter_allocation_scale":  1.5,
-    # Simulate — minimal overrides; trust schema defaults for advection/combustion
-    "cell_size":                 10.0,    # Smaller cells = more detail
+    # Simulate
+    "cell_size":                 0.01,   # 2 cm voxels = high detail, stops the flickering
 }
 
 
@@ -302,13 +301,15 @@ class FireIncidentManager:
         # Diagnostic — log schema recognition and attribute types
         for label, prim in [("flowSimulate", sim), ("flowEmitterSphere", emit),
                              ("flowOffscreen", off), ("flowRender", ren)]:
-            schema_type = prim.GetPrimTypeInfo().GetSchemaType()
-            is_known = bool(schema_type) and schema_type.IsValid()
+
+            # Safely get the type name directly from the prim
+            type_name = prim.GetTypeName()
             attrs = prim.GetAttributes()
             attr_info = [(a.GetName(), str(a.GetTypeName())) for a in attrs[:8]]
+
             carb.log_info(
                 f"[FireIncidentManager] {label}: "
-                f"type='{prim.GetTypeName()}' schema_known={is_known} "
+                f"type='{type_name}' "
                 f"attrs={attr_info}"
             )
 

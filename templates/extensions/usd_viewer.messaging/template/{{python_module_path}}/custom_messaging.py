@@ -2092,7 +2092,7 @@ class CustomMessageManager:
         self._init_robot()
         payload = event.payload
         command = payload.get('command', '')
-        distance = float(payload.get('distance', 50.0))
+        distance = float(payload.get('distance', 0.50))
         degrees = float(payload.get('degrees', 90.0))
 
         rc = self._robot_controller

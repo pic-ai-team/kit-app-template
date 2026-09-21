@@ -200,7 +200,7 @@ class APIServer:
             model (optional): Vision model — "qwen" (default) or "cosmos".
 
         Returns JSON with per-rack analysis including rack_id, rack_name,
-        stock_level, shelf_levels with product stock ratios.
+        stock_level, shelf_rows with product stock ratios.
         """
         from aiohttp import web
 

@@ -10,6 +10,5 @@
   "stage_prims_file": "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/stage_prims.json",
   "shelf_rows_file":  "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/shelf_rows.json",
 
-
-  "incident_spawn_zones": [[-80, -20, -200, 1000], [-620, -510, -180, 1400]]
+  "incident_spawn_zones": [[-0.8, -0.20, -2.00, 10.00], [-6.20, -5.10, -1.80, 14.00]]
 }

@@ -39,7 +39,7 @@ Key methods in `robot_camera.py`:
 - `capture_frame_full_res(width, height, quality)` — High-res capture without compression, recreates HydraTexture at requested resolution and restores default after capture
 
 ### Rack Name Logic
-Each product in the store has a `rack_id` attribute. During vision identification, the backend uses majority vote across identified `asset_keys` to determine the rack. The rack name is looked up from the `racks` table (seeded from `store_layout.json`).
+Each product in the store has a `rack_id` attribute. During vision identification, the backend uses majority vote across identified `asset_keys` to determine the rack. The rack name is looked up from the `racks` table (seeded from `rack_mapping.csv`).
 
 ### Shelf Stock Analysis Pipeline
 
@@ -73,7 +73,7 @@ After all waypoints:
             "stock": 40,
             "initial_stock": 60,
             "asset_keys": ["pringles_bbq", "pringles_cheese", "cheetos_double_cheese"],
-            "shelf_levels": [
+            "shelf_rows": [
                 {
                     "level": 1,
                     "floor_z": 114.08,

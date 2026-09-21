@@ -53,14 +53,14 @@ _shelf_rowS_FILE  = _cfg.get("shelf_rows_file",  "/home/aicenter/adrian/local-om
 # ---------------------------------------------------------------------------
 # Incident spawn zones — rectangles on the ground plane (floor level) where
 # incident objects (trash, spills, fire) can be randomly placed.
-# Each zone is (x_min, x_max, z_min, z_max) for Y-up stages.
+# Each zone is (x_min, x_max, z_min, z_max) for Y-up stages, in meters.
 # These should be aisle / open-floor areas, NOT inside shelves.
 # Edit or extend this list to match your store layout.
 # ---------------------------------------------------------------------------
 _INCIDENT_SPAWN_ZONES: list[tuple[float, float, float, float]] = _cfg.get("incident_spawn_zones",
 [
-    [-80, -20, -200, 1000], # Main aisle
-    [-620, -510, -180, 1400] # Drinks aisle
+    [-0.80, -0.20, -2.00, 10.00], # Main aisle
+    [-6.20, -5.10, -1.80, 14.00] # Drinks aisle
 ])
 
 carb.log_info(f"[UsdSpawner] Using incident spawn zones: {_INCIDENT_SPAWN_ZONES}")
@@ -291,13 +291,11 @@ def _save_scale_corrections(corrections: dict) -> None:
 # Used to scan stage for prims matching a given asset key.
 _STEM_TO_KEY: dict = {}
 _KEY_TO_STEM: dict = {}
-_ASSET_UNIT_SCALE: dict[str, float] = {}
 for _k, _fp in ASSET_LIBRARY.items():
     _stem = os.path.splitext(os.path.basename(_fp))[0]
     _STEM_TO_KEY[_stem] = _k
     _STEM_TO_KEY[_stem.replace("-", "_")] = _k
     _KEY_TO_STEM[_k] = _stem
-    _ASSET_UNIT_SCALE[_k] = 1.0 if _fp.startswith(_USD_ASSETS) else 100.0
 _STEM_TO_KEY_LOWER: dict[str, str] = {k.lower(): v for k, v in _STEM_TO_KEY.items()}
 
 
@@ -915,14 +913,10 @@ class UsdSpawner:
                     carb.log_warn(f"[UsdSpawner] Spawn: could not apply scale: {sc_err}")
 
         # Child prim holds the reference; its internal xformOps are unaffected.
-        # Primary assets (metersPerUnit=1.0) need 100x to reach centimeter stage.
-        # USD-Assets (metersPerUnit=0.01) are already in centimeters → scale 1.0.
         ref_path = prim_path + "/Ref"
         ref_xform = UsdGeom.Xform.Define(stage, ref_path)
         ref_prim = ref_xform.GetPrim()
 
-        _unit_scale = _ASSET_UNIT_SCALE.get(asset_key, 100.0)
-        ref_xform.AddScaleOp().Set(Gf.Vec3f(_unit_scale, _unit_scale, _unit_scale))
         ref_prim.GetReferences().AddReference(usd_path)
 
         # Tell USD to implicitly instance this.
@@ -1161,7 +1155,7 @@ class UsdSpawner:
             carb.log_warn("[UsdSpawner] ----------------------------------------------------------------------")
             carb.log_warn(f"[UsdSpawner] Checking Shelf Row {shelf_row}")
             # 4. Calculate Dynamic Margins (Even spacing of separate products across the shelf)
-            item_margin = 2.0  # Keep intra-product gap small and fixed (e.g., gap between two Pringles cans)
+            item_margin = 0.02  # Keep intra-product gap small and fixed (e.g., gap between two Pringles cans)
 
             # PASS 1: Calculate total physical width of ALL products on this shelf
             total_raw_width = 0.0
@@ -1348,19 +1342,16 @@ class UsdSpawner:
                     if not rng.IsEmpty():
                         raw_size = rng.GetSize()
 
-                        # 1. Apply base unit scale conversion (e.g., meters to cm) used during spawning
-                        unit_scale = _ASSET_UNIT_SCALE.get(asset_key, 1.0)
-
-                        # 2. Apply any custom user scale corrections saved in the UI
+                        # Apply any custom user scale corrections saved in the UI
                         sc = self._scale_corrections.get(asset_key, {})
                         sx = float(sc.get("scale_x", 1.0))
                         sy = float(sc.get("scale_y", 1.0))
                         sz = float(sc.get("scale_z", 1.0))
 
                         # Calculate final scaled extents
-                        scaled_x = abs(raw_size[0]) * unit_scale * sx
-                        scaled_y = abs(raw_size[1]) * unit_scale * sy
-                        scaled_z = abs(raw_size[2]) * unit_scale * sz
+                        scaled_x = abs(raw_size[0]) * sx
+                        scaled_y = abs(raw_size[1]) * sy
+                        scaled_z = abs(raw_size[2]) * sz
                         carb.log_warn(f"[UsdSpawner] USD Path: {usd_path}, raw_size: {raw_size}")
                         carb.log_warn(f"[UsdSpawner] Dimensions for {asset_key}: width: {scaled_y}, depth: {scaled_x}, height: {scaled_z}")
                         # Map native axes to contextual dimensions: (Width(Y), Depth(X), Height(Z))

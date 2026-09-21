@@ -15,7 +15,7 @@ If the prim ``/World/Floor`` exists its bounding box is used to determine
 the grid extents; otherwise the full ``/World`` bbox is used with padding.
 
 Usage:
-    mesh = RobotNavMesh(cell_size=10.0, robot_radius=30.0)
+    mesh = RobotNavMesh(cell_size=0.10, robot_radius=0.30)
     mesh.build_from_stage()            # scans /World for obstacle geometry
     path = mesh.find_path((x1, y1), (x2, y2))  # list of world (x,y) waypoints
 """
@@ -37,15 +37,15 @@ class RobotNavMesh:
 
     def __init__(
         self,
-        cell_size: float = 10.0,
-        robot_radius: float = 30.0,
+        cell_size: float = 0.10,
+        robot_radius: float = 0.30,
         floor_z: float = 0.0,
-        scan_height: float = 30.0,
+        scan_height: float = 0.30,
     ):
         """
         Args:
-            cell_size: Size of each grid cell in scene units (cm).
-            robot_radius: Robot bounding-circle radius in scene units.
+            cell_size: Size of each grid cell in scene units (meters).
+            robot_radius: Robot bounding-circle radius in scene units (meters).
                           Used for C-Space inflation.
             floor_z: Z coordinate of the floor plane (Z-up store).
             scan_height: Only geometry between floor_z and floor_z + scan_height
@@ -165,8 +165,8 @@ class RobotNavMesh:
                         world_x_max = hi[0] + pad
                         world_y_max = hi[1] + pad
                     else:
-                        world_x_min, world_y_min = -1000.0, -1000.0
-                        world_x_max, world_y_max = 2000.0, 2000.0
+                        world_x_min, world_y_min = -10.0, -10.0
+                        world_x_max, world_y_max = 20.0, 20.0
 
             self._origin_x = world_x_min
             self._origin_y = world_y_min
@@ -552,8 +552,8 @@ _nav_mesh: Optional[RobotNavMesh] = None
 
 
 def get_robot_nav_mesh(
-    cell_size: float = 10.0,
-    robot_radius: float = 50.0,
+    cell_size: float = 0.10,
+    robot_radius: float = 0.50,
 ) -> RobotNavMesh:
     """Get or create the singleton navigation mesh."""
     global _nav_mesh
