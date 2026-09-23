@@ -373,6 +373,7 @@ class APIServer:
         try:
             data = await request.json()
             route = data.get("route", "").strip()
+            robot_id = data.get("robot_id")  # optional; defaults to primary
             if not route:
                 return web.json_response(
                     {"success": False, "error": "'route' field is required in JSON body"},
@@ -381,9 +382,8 @@ class APIServer:
 
             from .robots.robot_controller import get_robot_controller
 
-            rc = get_robot_controller()
-            rc.initialize()
-            navigation_result = rc.navigate_route(route)  # This will run in background and update robot state
+            fleet = get_robot_controller()
+            navigation_result = fleet.navigate_route(route, robot_id=robot_id)
 
             return web.json_response(navigation_result)
 
@@ -401,9 +401,9 @@ class APIServer:
         from aiohttp import web
         try:
             from .robots.robot_controller import get_robot_controller
-            rc = get_robot_controller()
-            rc.initialize()
-            status = rc.get_status()
+            robot_id = request.query.get("robot_id")
+            fleet = get_robot_controller()
+            status = fleet.get_status(robot_id=robot_id)
             return web.json_response(status)
         except Exception as e:
             carb.log_error(f"[APIServer] Robot status error: {e}")
@@ -414,9 +414,9 @@ class APIServer:
         from aiohttp import web
         try:
             from .robots.robot_controller import get_robot_controller
-            rc = get_robot_controller()
-            rc.initialize()
-            result = rc.stop()
+            robot_id = request.query.get("robot_id")
+            fleet = get_robot_controller()
+            result = fleet.stop(robot_id=robot_id)
             return web.json_response(result)
         except Exception as e:
             carb.log_error(f"[APIServer] Robot couldn't be stopped: {e}")
@@ -427,10 +427,10 @@ class APIServer:
         from aiohttp import web
         try:
             from .robots.robot_controller import get_robot_controller
-            rc = get_robot_controller()
-            rc.initialize()
-            rc.stop()
-            result = rc.return_to_base()
+            robot_id = request.query.get("robot_id")
+            fleet = get_robot_controller()
+            fleet.stop(robot_id=robot_id)
+            result = fleet.return_to_base(robot_id=robot_id)
             return web.json_response(result)
         except Exception as e:
             carb.log_error(f"[APIServer] Robot couldn't return to base: {e}")
@@ -441,9 +441,9 @@ class APIServer:
         from aiohttp import web
         try:
             from .robots.robot_controller import get_robot_controller
-            rc = get_robot_controller()
-            rc.initialize()
-            status = rc.get_camera_stream_status()
+            robot_id = request.query.get("robot_id")
+            fleet = get_robot_controller()
+            status = fleet.get_camera_stream_status(robot_id=robot_id)
             return web.json_response({"stream": status})
         except Exception as e:
             carb.log_error(f"[APIServer] Robot camera status error: {e}")
@@ -453,9 +453,17 @@ class APIServer:
         """Return latest Kit-side robot frame (base64 JPEG + metadata)."""
         from aiohttp import web
         try:
-            from .robots.robot_camera import get_robot_camera
+            from .robots.robot_controller import get_robot_controller
 
-            camera = get_robot_camera()
+            robot_id = request.query.get("robot_id")
+            fleet = get_robot_controller()
+            rc = fleet.resolve(robot_id)
+            camera = rc._camera if rc else None
+            if camera is None:
+                return web.json_response(
+                    {"ok": False, "error": "No robot available"},
+                    status=404,
+                )
             frame = camera.get_latest_stream_frame()
             status = camera.get_stream_status()
             if not frame:

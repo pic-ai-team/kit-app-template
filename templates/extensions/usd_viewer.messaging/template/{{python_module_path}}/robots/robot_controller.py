@@ -26,14 +26,18 @@ import asyncio
 from anyio import Path
 import carb
 
-from .robot_nav_mesh import RobotNavMesh, get_robot_nav_mesh
+from .robot_nav_mesh import (
+    RobotNavMesh,
+    get_robot_nav_mesh_for,
+    rebuild_for as rebuild_nav_mesh_for,
+)
 from .robot_drive_controller import (
     ROBOT_MOVE_SPEED,
     ROBOT_PRIM_PATH,
     ROBOT_TURN_SPEED,
     RobotDriveController,
     get_robot_drive_controller,
-) 
+)
 from .robot_camera import RobotCamera, get_robot_camera
 
 # Prefix used to identify robot nav presets / routes
@@ -55,11 +59,30 @@ try:
 except Exception as e:
     carb.log_error(f"Failed to load robot_config.json: {e}")
 
-### CURRENT ROBOT:
-ACTIVE_ROBOT = "service_robotV1"
-if ACTIVE_ROBOT in ROBOT_CONFIG_DATA:
+
+def get_enabled_robot_ids() -> List[str]:
+    """Return the robot ids marked ``enabled`` (or all, if the flag is absent)."""
+    enabled = [k for k, v in ROBOT_CONFIG_DATA.items() if v.get("enabled", True)]
+    return enabled if enabled else list(ROBOT_CONFIG_DATA.keys())
+
+
+def get_primary_robot_id() -> Optional[str]:
+    """
+    Return the 'primary' robot id — the first enabled entry in robot_config.json.
+
+    Used as the default target when a message omits ``robot_id`` (backward
+    compatibility).  Returns None if the config is empty.
+    """
+    ids = get_enabled_robot_ids()
+    return ids[0] if ids else None
+
+
+# Legacy single-robot default (kept for import compatibility; prefer
+# get_primary_robot_id()).  Falls back to the first configured robot.
+ACTIVE_ROBOT = get_primary_robot_id()
+if ACTIVE_ROBOT and ACTIVE_ROBOT in ROBOT_CONFIG_DATA:
     ACTIVE_ROBOT_CONFIG = ROBOT_CONFIG_DATA[ACTIVE_ROBOT]
-    carb.log_info(f"Loaded robot config for '{ACTIVE_ROBOT}': {ACTIVE_ROBOT_CONFIG}")
+    carb.log_info(f"Loaded robot config for primary robot '{ACTIVE_ROBOT}': {ACTIVE_ROBOT_CONFIG}")
 
 
 class RobotController:
@@ -73,18 +96,23 @@ class RobotController:
         controller.shutdown()
     """
 
-    def __init__(self, robot_id: str = ACTIVE_ROBOT) -> None:
-        # Read robot config from JSON file
-        if robot_id not in ROBOT_CONFIG_DATA:
-            fallback = list(ROBOT_CONFIG_DATA.keys())[0]
-            carb.log_warn(f"[RobotController] '{robot_id}' not found. Falling back to '{fallback}'.")
+    def __init__(self, robot_id: Optional[str] = None) -> None:
+        # Resolve robot id (None -> primary; unknown -> first configured).
+        if robot_id is None:
+            robot_id = get_primary_robot_id()
+        if not robot_id or robot_id not in ROBOT_CONFIG_DATA:
+            fallback = list(ROBOT_CONFIG_DATA.keys())[0] if ROBOT_CONFIG_DATA else None
+            if robot_id:
+                carb.log_warn(f"[RobotController] '{robot_id}' not found. Falling back to '{fallback}'.")
             robot_id = fallback
+        if robot_id is None:
+            carb.log_error("[RobotController] No robots configured in robot_config.json")
 
         self.robot_id = robot_id
         self.config = ROBOT_CONFIG_DATA[robot_id]
-        
-        carb.log_info(f"[RobotController] Initialized with robot_id='{self.robot_id}' and config: {self.config}")
-    
+
+        carb.log_info(f"[RobotController] Created controller for robot_id='{self.robot_id}' config: {self.config}")
+
         # Navigation Mesh that represents the walkable area and obstacles for pathfinding
         self._nav_mesh: Optional[RobotNavMesh] = None
         # Drive controller that manages robot movement commands and state
@@ -110,27 +138,41 @@ class RobotController:
     # Lifecycle
     # ------------------------------------------------------------------
 
-    def initialize(self) -> bool:
-        """Build the nav mesh and start the drive controller loop."""
+    def initialize(self, start_stream: bool = True) -> bool:
+        """Build the nav mesh and start the drive controller loop.
+
+        Set ``start_stream=False`` when the caller will start the camera
+        stream itself (e.g. the fleet, which staggers stream starts).
+        """
         if self._initialized:
             return True
 
-        carb.log_info("[RobotController] Initializing...")
+        carb.log_info(f"[RobotController] Initializing robot '{self.robot_id}'...")
 
+        robot_radius = float(self.config.get("robot_radius", 0.50))
+        robot_prim_path = self.config.get("robot_prim_path", ROBOT_PRIM_PATH)
 
-        # Nav mesh (not yet initialized, since requires stage geometry to build.)
-        self._nav_mesh = get_robot_nav_mesh(cell_size=0.10, robot_radius=0.50)
+        # Nav mesh — shares the stage obstacle scan, inflated to this robot's
+        # footprint.  Not built yet here (requires stage geometry); built on
+        # first pathfind or via build_nav_mesh().
+        self._nav_mesh = get_robot_nav_mesh_for(
+            self.robot_id, cell_size=0.10, robot_radius=robot_radius
+        )
 
-        # Drive controller
-        self._drive = get_robot_drive_controller(robot_prim_path=self.config.get("robot_prim_path", ROBOT_PRIM_PATH),
-                                                 robot_move_speed=self.config.get("robot_move_speed", ROBOT_MOVE_SPEED),
-                                                 robot_turn_speed=self.config.get("robot_turn_speed", ROBOT_TURN_SPEED))
+        # Drive controller (per-robot instance with its own update subscription)
+        self._drive = get_robot_drive_controller(
+            robot_id=self.robot_id,
+            robot_prim_path=robot_prim_path,
+            robot_move_speed=self.config.get("robot_move_speed", ROBOT_MOVE_SPEED),
+            robot_turn_speed=self.config.get("robot_turn_speed", ROBOT_TURN_SPEED),
+            nav_mesh=self._nav_mesh,
+        )
         self._drive.start()
         self._drive.set_on_arrive(self._on_robot_arrived)
         self._drive.set_on_status(self._on_drive_status)
 
-        # Camera
-        self._camera = get_robot_camera(robot_prim_path=self.config.get("robot_prim_path", ROBOT_PRIM_PATH))
+        # Camera (per-robot instance with a uniquely-named offscreen render)
+        self._camera = get_robot_camera(robot_id=self.robot_id, robot_prim_path=robot_prim_path)
         self._camera.configure_backend_stream(
             backend_url="http://localhost:8000",
             fps=self.config.get("robot_stream_fps", 0.5),
@@ -139,7 +181,8 @@ class RobotController:
             quality=self.config.get("robot_stream_quality", 60),
             robot_id=f"{self.robot_id}",
         )
-        self._camera.start_backend_stream()
+        if start_stream:
+            self._camera.start_backend_stream()
 
         # Load saved presets
         self._load_nav_positions()
@@ -155,15 +198,20 @@ class RobotController:
         Should be called after the USD stage is fully loaded.
         Returns grid info dict.
         """
-        if self._nav_mesh is None:
-            self._nav_mesh = get_robot_nav_mesh(cell_size=0.10, robot_radius=0.50)
+        robot_radius = float(self.config.get("robot_radius", 0.50))
+        # Force a fresh stage scan for this robot (rescans the shared base grid).
+        self._nav_mesh = rebuild_nav_mesh_for(
+            self.robot_id, cell_size=0.10, robot_radius=robot_radius
+        )
+        # Keep the drive controller's lazily-resolved mesh in sync.
+        if self._drive is not None:
+            self._drive._nav_mesh = self._nav_mesh
 
-        ok = self._nav_mesh.build_from_stage()
         info = self._nav_mesh.get_grid_info()
-        if ok:
-            carb.log_info(f"[RobotController] Nav mesh built: {info}")
+        if self._nav_mesh.is_built:
+            carb.log_info(f"[RobotController] Nav mesh built for '{self.robot_id}': {info}")
         else:
-            carb.log_error("[RobotController] Nav mesh build failed")
+            carb.log_error(f"[RobotController] Nav mesh build failed for '{self.robot_id}'")
         return info
 
     def shutdown(self) -> None:
@@ -180,8 +228,8 @@ class RobotController:
         self._ensure_initialized()
         return self._camera.get_stream_status()
     
-    def start_camera_stream(self, backend_url: str = None) -> Dict[str, Any]:
-        """Start continuous robot camera streaming."""
+    def start_camera_stream(self, backend_url: str = None, phase_offset: float = 0.0) -> Dict[str, Any]:
+        """Start continuous robot camera streaming (per-robot on/off switch)."""
         self._ensure_initialized()
         self._camera.configure_backend_stream(
             backend_url=backend_url or "http://localhost:8000",
@@ -190,6 +238,7 @@ class RobotController:
             height=self.config.get("robot_stream_height", 300),
             quality=self.config.get("robot_stream_quality", 60),
             robot_id=f"{self.robot_id}",
+            phase_offset=phase_offset,
         )
         self._camera.start_backend_stream()
         return {
@@ -223,6 +272,7 @@ class RobotController:
         if self._on_status:
             pos = self._drive.get_position() if self._drive else None
             self._on_status({
+                "robot_id": self.robot_id,
                 "event": "arrived",
                 "position": list(pos[:3]) if pos else None,
                 "yaw": pos[3] if pos else None,
@@ -232,6 +282,7 @@ class RobotController:
     def _on_drive_status(self, x: float, y: float, z: float, yaw: float, state: str) -> None:
         if self._on_status:
             self._on_status({
+                "robot_id": self.robot_id,
                 "event": "status",
                 "position": [x, y, z],
                 "yaw": yaw,
@@ -355,7 +406,25 @@ class RobotController:
             f"[RobotController] Route: navigating to waypoint "
             f"({loc[0]:.0f}, {loc[1]:.0f}), {len(self._route_queue)} remaining"
         )
-        self._drive.navigate_to(loc[0], loc[1], target_yaw=yaw)
+        ok = self._drive.navigate_to(loc[0], loc[1], target_yaw=yaw)
+        if not ok:
+            # e.g. waypoint inside a no-go zone — stop the whole route instead
+            # of leaving the UI waiting for an arrival that never comes.
+            carb.log_warn(
+                f"[RobotController] Route leg to ({loc[0]:.1f},{loc[1]:.1f}) failed — "
+                f"aborting route"
+            )
+            self._route_queue = []
+            self._navigating_route = False
+            if self._on_status:
+                pos = self._drive.get_position() if self._drive else None
+                self._on_status({
+                    "robot_id": self.robot_id,
+                    "event": "route_aborted",
+                    "position": list(pos[:3]) if pos else None,
+                    "yaw": pos[3] if pos else None,
+                    "state": "idle",
+                })
 
     # ------------------------------------------------------------------
     # Await-able navigation (for automated workflows)
@@ -446,10 +515,11 @@ class RobotController:
     def get_status(self) -> Dict[str, Any]:
         """Return current robot state for the UI."""
         if not self._initialized or not self._drive:
-            return {"initialized": False}
+            return {"initialized": False, "robot_id": self.robot_id}
 
         pos = self._drive.get_position()
         return {
+            "robot_id": self.robot_id,
             "initialized": True,
             "state": self._drive.state_name,
             "is_idle": self._drive.is_idle,
@@ -482,9 +552,11 @@ class RobotController:
         carb.log_info("[RobotController] Reloaded positions and routes from disk")
 
     def get_grid_data(self) -> Optional[Dict[str, Any]]:
-        """Return grid data for frontend visualization."""
+        """Return grid data for frontend visualization (tagged with robot_id)."""
         if self._nav_mesh and self._nav_mesh.is_built:
-            return self._nav_mesh.get_grid_data()
+            data = dict(self._nav_mesh.get_grid_data())
+            data["robot_id"] = self.robot_id
+            return data
         return None
 
     def _load_nav_positions(self) -> None:
@@ -557,13 +629,53 @@ class RobotController:
             self.initialize()
 
 
-# Singleton
-_robot_controller: Optional[RobotController] = None
+# ---------------------------------------------------------------------------
+# Robot entry points.
+#
+# get_robot_controller() is THE entry point: it returns the FleetController —
+# a single interface that spans the whole robot fleet.  It exposes the same
+# per-robot commands as the old single-robot API (defaulting to the primary
+# robot when no robot_id is given) plus fleet-wide helpers (init_all,
+# shutdown_all, get_status_all, per-robot stream on/off).
+#
+# For a specific robot's controller directly, use get_robot_controller_by_id().
+# ---------------------------------------------------------------------------
+_controllers: Dict[str, RobotController] = {}
 
 
-def get_robot_controller(robot_id: str = ACTIVE_ROBOT) -> RobotController:
-    global _robot_controller
-    if _robot_controller is None:
-        _robot_controller = RobotController(robot_id=robot_id)
-    return _robot_controller
+def get_robot_controller_by_id(robot_id: Optional[str] = None) -> RobotController:
+    """
+    Get or create the ``RobotController`` for ONE robot.
+
+    Args:
+        robot_id: The robot key from robot_config.json.  None (or an unknown
+                  id) resolves to the primary robot (first enabled entry).
+    """
+    if robot_id is None or robot_id not in ROBOT_CONFIG_DATA:
+        primary = get_primary_robot_id()
+        if robot_id:
+            carb.log_warn(f"[RobotController] Unknown robot_id '{robot_id}' — using primary '{primary}'")
+        robot_id = primary if primary else (list(ROBOT_CONFIG_DATA.keys())[0] if ROBOT_CONFIG_DATA else None)
+
+    ctrl = _controllers.get(robot_id)
+    if ctrl is None:
+        ctrl = RobotController(robot_id=robot_id)
+        _controllers[robot_id] = ctrl
+    return ctrl
+
+
+def get_robot_controller():
+    """
+    Primary entry point — returns the **FleetController** (interface to all
+    robots).
+
+    The returned object spans the whole fleet: every command accepts an
+    optional ``robot_id`` (defaulting to the primary robot), and fleet-wide
+    helpers (``init_all``, ``shutdown_all``, ``get_status_all``, per-robot
+    stream on/off) are available.  Under the hood each robot is driven by its
+    own single ``RobotController`` (see get_robot_controller_by_id()).
+    """
+    # Lazy import to avoid a circular import (robot_fleet imports this module).
+    from .robot_fleet import get_robot_fleet
+    return get_robot_fleet()
 

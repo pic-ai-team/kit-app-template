@@ -878,10 +878,10 @@ class UsdSpawner:
             rot_y = Gf.Rotation(Gf.Vec3d(0, 1, 0), ey)
             rot_x = Gf.Rotation(Gf.Vec3d(1, 0, 0), ex)
             effective_rotation = rot_x * rot_y * rot_z
-            carb.log_warn(
-                f"[UsdSpawner] Spawn: using saved rotation correction"
-                f" X={ex}° Y={ey}° Z={ez}° for '{asset_key}'"
-            )
+            #carb.log_warn(
+            #    f"[UsdSpawner] Spawn: using saved rotation correction"
+            #    f" X={ex}° Y={ey}° Z={ez}° for '{asset_key}'"
+            #)
 
         # Apply effective rotation (inherited + correction) if any.
         if effective_rotation is not None:
@@ -890,7 +890,7 @@ class UsdSpawner:
                 q = Gf.Quatd(quat_raw.GetReal(), Gf.Vec3d(quat_raw.GetImaginary()))
                 orient_op = xform.AddOrientOp(UsdGeom.XformOp.PrecisionDouble)
                 orient_op.Set(q)
-                carb.log_warn(f"[UsdSpawner] Spawn: applied rotation quaternion {q} to '{prim_path}'")
+                #carb.log_warn(f"[UsdSpawner] Spawn: applied rotation quaternion {q} to '{prim_path}'")
             except Exception as rot_err:
                 carb.log_warn(f"[UsdSpawner] Spawn: could not apply rotation: {rot_err}")
 
@@ -905,10 +905,10 @@ class UsdSpawner:
                 try:
                     scale_op = xform.AddScaleOp(UsdGeom.XformOp.PrecisionFloat)
                     scale_op.Set(Gf.Vec3f(sx, sy, sz))
-                    carb.log_warn(
-                        f"[UsdSpawner] Spawn: applied scale correction"
-                        f" ({sx},{sy},{sz}) for '{asset_key}'"
-                    )
+                    #carb.log_warn(
+                    #    f"[UsdSpawner] Spawn: applied scale correction"
+                    #    f" ({sx},{sy},{sz}) for '{asset_key}'"
+                    #)
                 except Exception as sc_err:
                     carb.log_warn(f"[UsdSpawner] Spawn: could not apply scale: {sc_err}")
 
@@ -947,19 +947,19 @@ class UsdSpawner:
                     old_v = cur[up_idx]
                     cur[up_idx] += snap_y_to - v_min
                     translate_op.Set(Gf.Vec3d(*cur))
-                    carb.log_warn(
-                        f"[UsdSpawner] Shelf-snap (axis={up_idx}): bbox_min={v_min:.2f}  "
-                        f"snap_to={snap_y_to:.2f}  translate {old_v:.2f} → {cur[up_idx]:.2f}"
-                    )
+                    #carb.log_warn(
+                    #    f"[UsdSpawner] Shelf-snap (axis={up_idx}): bbox_min={v_min:.2f}  "
+                    #    f"snap_to={snap_y_to:.2f}  translate {old_v:.2f} → {cur[up_idx]:.2f}"
+                    #)
                 elif v_min < floor_level - 0.5:
                     cur = list(translate_op.Get(Usd.TimeCode.Default()))
                     old_v = cur[up_idx]
                     cur[up_idx] += floor_level - v_min
                     translate_op.Set(Gf.Vec3d(*cur))
-                    carb.log_warn(
-                        f"[UsdSpawner] Floor-snap (axis={up_idx}): v_min={v_min:.1f}  "
-                        f"floor={floor_level:.1f}  translate {old_v:.2f} → {cur[up_idx]:.2f}"
-                    )
+                    #carb.log_warn(
+                    #    f"[UsdSpawner] Floor-snap (axis={up_idx}): v_min={v_min:.1f}  "
+                    #    f"floor={floor_level:.1f}  translate {old_v:.2f} → {cur[up_idx]:.2f}"
+                    #)
 
                 # Horizontal centering: compensate for assets whose USDZ origin is at
                 # a geometry edge rather than the visual center. No-op for primary assets
@@ -975,9 +975,9 @@ class UsdSpawner:
                         h_adjusted = True
                 if h_adjusted:
                     translate_op.Set(Gf.Vec3d(*cur))
-                    carb.log_warn(
-                        f"[UsdSpawner] Spawn: horizontal bbox-center correction applied for '{asset_key}'"
-                    )
+                    #carb.log_warn(
+                    #    f"[UsdSpawner] Spawn: horizontal bbox-center correction applied for '{asset_key}'"
+                    #)
         except Exception as snap_err:
             carb.log_warn(f"[UsdSpawner] Floor-snap failed (asset may be partially underground): {snap_err}")
 
@@ -990,14 +990,14 @@ class UsdSpawner:
             if ox or oy or oz:
                 cur = translate_op.Get(Usd.TimeCode.Default())
                 translate_op.Set(Gf.Vec3d(cur[0] + ox, cur[1] + oy, cur[2] + oz))
-                carb.log_warn(
-                    f"[UsdSpawner] Spawn: applied translation offset"
-                    f" ({ox},{oy},{oz}) cm to '{prim_path}'"
-                )
+                #carb.log_warn(
+                #    f"[UsdSpawner] Spawn: applied translation offset"
+                #    f" ({ox},{oy},{oz}) cm to '{prim_path}'"
+                #)
 
-        carb.log_info(
-            f"[UsdSpawner] Spawned '{usd_path}' → '{prim_path}'  pos={position}"
-        )
+        #carb.log_info(
+        #    f"[UsdSpawner] Spawned '{usd_path}' → '{prim_path}'  pos={position}"
+        #)
 
         if not skip_inventory_update:
             # Record for later deletion (in-memory + persistent inventory)
@@ -1023,17 +1023,17 @@ class UsdSpawner:
                 instance_msg = ""
 
             # 2. Log the status of the outer prim
-            carb.log_warn(
-                f"[UsdSpawner][DEBUG] outer  valid={outer.IsValid()}  "
-                f"active={outer.IsActive()}  type='{outer.GetTypeName()}'"
-            )
+            #carb.log_warn(
+            #    f"[UsdSpawner][DEBUG] outer  valid={outer.IsValid()}  "
+            #    f"active={outer.IsActive()}  type='{outer.GetTypeName()}'"
+            #)
 
             # 3. Log the status of the reference (now includes instance_msg!)
-            carb.log_warn(
-                f"[UsdSpawner][DEBUG] ref    valid={ref.IsValid()}  "
-                f"active={ref.IsActive()}  type='{ref.GetTypeName()}'  "
-                f"children={len(ref_children)}{instance_msg}"
-            )
+            #carb.log_warn(
+            #    f"[UsdSpawner][DEBUG] ref    valid={ref.IsValid()}  "
+            #    f"active={ref.IsActive()}  type='{ref.GetTypeName()}'  "
+            #    f"children={len(ref_children)}{instance_msg}"
+            #)
 
             # 4. Error handling if children are still missing
             if not ref_children:
@@ -1043,12 +1043,13 @@ class UsdSpawner:
                 )
             else:
                 for c in ref_children[:5]:
-                    carb.log_warn(f"[UsdSpawner][DEBUG]   child: {c.GetPath()}  type={c.GetTypeName()}")
+                    #carb.log_warn(f"[UsdSpawner][DEBUG]   child: {c.GetPath()}  type={c.GetTypeName()}")
+                    pass
 
             # 5. Check visibility
             imageable = UsdGeom.Imageable(outer)
             vis = imageable.ComputeVisibility(Usd.TimeCode.Default())
-            carb.log_warn(f"[UsdSpawner][DEBUG] visibility='{vis}'")
+            #carb.log_warn(f"[UsdSpawner][DEBUG] visibility='{vis}'")
 
             # 6. Check world bounds (may be empty if geometry hasn't cooked yet)
             try:
@@ -1060,10 +1061,10 @@ class UsdSpawner:
                 )
                 bbox = bbox_cache.ComputeWorldBound(outer)
                 rng  = bbox.GetRange()
-                carb.log_warn(
-                    f"[UsdSpawner][DEBUG] bbox min={rng.GetMin()}  max={rng.GetMax()}  "
-                    f"empty={rng.IsEmpty()}"
-                )
+                #carb.log_warn(
+                #    f"[UsdSpawner][DEBUG] bbox min={rng.GetMin()}  max={rng.GetMax()}  "
+                #    f"empty={rng.IsEmpty()}"
+                #)
             except Exception as bbox_err:
                 carb.log_warn(f"[UsdSpawner][DEBUG] bbox error: {bbox_err}")
 
@@ -1123,8 +1124,8 @@ class UsdSpawner:
 
         carb.log_warn("[UsdSpawner] ====================================================================================")
         carb.log_warn(f"[UsdSpawner] Start Restocking on Rack {rack_id}")
-        carb.log_warn("[UsdSpawner] ====================================================================================")
-        carb.log_warn("[UsdSpawner] Restock Step 1 Complete")
+        #carb.log_warn("[UsdSpawner] ====================================================================================")
+        #carb.log_warn("[UsdSpawner] Restock Step 1 Complete")
         # 2. Extract normalized direction vectors for procedural spatial calculations
         width_dir = rack_info.get("shelf_width_direction", [1.0, 0.0, 0.0])
         width_dir = [float(width_dir[0]), float(width_dir[1]), float(width_dir[2])]
@@ -1132,7 +1133,7 @@ class UsdSpawner:
         depth_dir = [float(depth_dir[0]), float(depth_dir[1]), float(depth_dir[2])]
         remaining_to_spawn = quantity_ordered
         total_spawned = 0
-        carb.log_warn(f"[UsdSpawner] Width dir: {width_dir}  Depth dir: {depth_dir}")
+        #carb.log_warn(f"[UsdSpawner] Width dir: {width_dir}  Depth dir: {depth_dir}")
         relocated_or_spawned_prims = []
         # 3. Process each shelf containing the target product
         for shelf in shelves:
@@ -1152,8 +1153,8 @@ class UsdSpawner:
                 continue
 
             shelf_row = shelf.get("shelf_row")
-            carb.log_warn("[UsdSpawner] ----------------------------------------------------------------------")
-            carb.log_warn(f"[UsdSpawner] Checking Shelf Row {shelf_row}")
+            #carb.log_warn("[UsdSpawner] ----------------------------------------------------------------------")
+            #carb.log_warn(f"[UsdSpawner] Checking Shelf Row {shelf_row}")
             # 4. Calculate Dynamic Margins (Even spacing of separate products across the shelf)
             item_margin = 0.02  # Keep intra-product gap small and fixed (e.g., gap between two Pringles cans)
 
@@ -1166,12 +1167,12 @@ class UsdSpawner:
 
                 # Raw width = (Width * Facings) + the tiny gaps between the facings
                 total_raw_width += (i_w * f_count) + (item_margin * (f_count - 1))
-            carb.log_warn(f"[UsdSpawner] Step 4: Restock Step 4 Pass 1 Complete. Total raw width: {total_raw_width}")
+            #carb.log_warn(f"[UsdSpawner] Step 4: Restock Step 4 Pass 1 Complete. Total raw width: {total_raw_width}")
             # Distribute remaining shelf space evenly between distinct product groups
             # We divide by (len(sequence) - 1) to have no padding on the left and right side
             available_empty_space = max(0.0, shelf_width - total_raw_width)
             dynamic_margin = available_empty_space / (len(sequence) - 1) if sequence else 0.0
-            carb.log_warn(f"[UsdSpawner] Step 4: Available space: {available_empty_space}, Dynamic Margin: {dynamic_margin}")
+            #carb.log_warn(f"[UsdSpawner] Step 4: Available space: {available_empty_space}, Dynamic Margin: {dynamic_margin}")
 
             if available_empty_space <= 0.0:
                 carb.log_error(f"[UsdSpawner] Products require more space than available => Restocking not possible in shelf row {shelf_row}")
@@ -1185,14 +1186,14 @@ class UsdSpawner:
 
             item_w, item_d, item_h = self._get_usd_item_dimensions(asset_key)
 
-            carb.log_warn("[UsdSpawner] Step 4: Checking Planogram item dimensions")
+            #carb.log_warn("[UsdSpawner] Step 4: Checking Planogram item dimensions")
             for item in sequence:
                 item_key = item.get("asset_key")
                 facing_count = item.get("facing_count", 1)
 
                 # Width of this specific product group
                 group_width = (self._get_usd_item_width(item_key) * facing_count) + (item_margin * (facing_count - 1))
-                carb.log_warn(f"[UsdSpawner] Step 4: item: {item_key}, group_width: {group_width}")
+                #carb.log_warn(f"[UsdSpawner] Step 4: item: {item_key}, group_width: {group_width}")
                 if item_key == asset_key:
                     target_zone_start_offset = current_width_offset
                     target_facing_count = facing_count
@@ -1201,7 +1202,7 @@ class UsdSpawner:
 
                 # Advance the offset: Add the group width PLUS the dynamic margin between distinct products
                 current_width_offset += group_width + dynamic_margin
-            carb.log_warn("[UsdSpawner] Restock Step 4 all Complete")
+            #carb.log_warn("[UsdSpawner] Restock Step 4 all Complete")
             # 5. Clear Foreign Objects (Oriented Spatial Sweep)
             # Calculate the geometric center of the target zone for the overlap query
             center_x = anchor[0] + (width_dir[0] * (target_zone_start_offset + (target_zone_width / 2.0))) + (depth_dir[0] * (shelf_depth / 2.0))
@@ -1210,12 +1211,12 @@ class UsdSpawner:
 
             zone_center = [center_x, center_y, center_z]
             half_extents = [target_zone_width / 2.0, shelf_depth / 2.0, item_h / 2.0]
-            carb.log_warn("[UsdSpawner] Step 5: Item Bounding Box:")
-            carb.log_warn(f"zone_center: {zone_center}")
-            carb.log_warn(f"half_extents: {half_extents}")
+            #carb.log_warn("[UsdSpawner] Step 5: Item Bounding Box:")
+            #carb.log_warn(f"zone_center: {zone_center}")
+            #carb.log_warn(f"half_extents: {half_extents}")
             # Query PhysX for prims within the oriented bounding box
             prims_in_zone = self._get_prims_in_obb(center=zone_center, half_extents=half_extents, w_dir=width_dir, d_dir=depth_dir)
-            carb.log_warn(f"[UsdSpawner] Step 5: Prims in zone for {asset_key}: {str(prims_in_zone)}")
+            #carb.log_warn(f"[UsdSpawner] Step 5: Prims in zone for {asset_key}: {str(prims_in_zone)}")
             valid_existing_prims = []
             for prim in prims_in_zone:
                 # Bypass structural fixtures (shelves, racks) to prevent deleting store geometry
@@ -1231,14 +1232,14 @@ class UsdSpawner:
                     valid_existing_prims.append(prim)
                 else:
                     # Isolate physics-disrupting foreign objects
-                    carb.log_warn(f"[UsdSpawner] Step 5: Delete foreign prim: {prim}")
+                    #carb.log_warn(f"[UsdSpawner] Step 5: Delete foreign prim: {prim}")
                     prim_path = str(prim.GetPath())
                     self._on_delete_request({"prim_path": prim_path})
 
-            carb.log_warn("[UsdSpawner] Restock Step 5 Complete")
+            #carb.log_warn("[UsdSpawner] Restock Step 5 Complete")
             # 6. Generate the Theoretical Grid Pool
             max_depth_capacity = int(shelf_depth // (item_d + item_margin))
-            carb.log_warn(f"[UsdSpawner] Step 6: Max Depth Capacity: {max_depth_capacity}, Facing coung: {target_facing_count}")
+            #carb.log_warn(f"[UsdSpawner] Step 6: Max Depth Capacity: {max_depth_capacity}, Facing coung: {target_facing_count}")
             grid_slots = []
 
             for row in range(max_depth_capacity):
@@ -1259,23 +1260,23 @@ class UsdSpawner:
 
             # Sort grid slots (lowest row_index represents the back of the shelf)
             grid_slots.sort(key=lambda slot: slot["row_index"], reverse=True)
-            carb.log_warn(f"[UsdSpawner] Step 6: {len(grid_slots)} Grid slots available: {grid_slots}")
-            carb.log_warn("[UsdSpawner] Restock Step 6 Complete")
+            #carb.log_warn(f"[UsdSpawner] Step 6: {len(grid_slots)} Grid slots available: {grid_slots}")
+            #carb.log_warn("[UsdSpawner] Restock Step 6 Complete")
 
             # 7. Facing: Align valid existing stock to the frontmost available slots
             for prim in valid_existing_prims:
                 if grid_slots:
                     front_slot = grid_slots.pop(0)
-                    carb.log_warn(f"[UsdSpawner] Step 7: move {prim} to {front_slot['pos']}")
+                    #carb.log_warn(f"[UsdSpawner] Step 7: move {prim} to {front_slot['pos']}")
                     self._translate_prim(prim, front_slot["pos"])
                     self._rotate_prim_to_face_shelf_front(prim, depth_dir)
                     relocated_or_spawned_prims.append(prim)
                 else:
                     # Zone over-capacity; discard excess manual stock to maintain grid integrity
                     prim_path = str(prim.GetPath())
-                    carb.log_error(f"[UsdSpawner] Step 7: delete excessive {prim} ")
+                    #carb.log_error(f"[UsdSpawner] Step 7: delete excessive {prim} ")
                     self._on_delete_request({"prim_path": prim_path})
-            carb.log_warn("[UsdSpawner] Restock Step 7 Complete")
+            #carb.log_warn("[UsdSpawner] Restock Step 7 Complete")
 
             # 8. Restocking: Populate remaining grid slots up to the ordered quantity
             quantity_to_spawn_on_shelf = min(remaining_to_spawn, len(grid_slots))
@@ -1289,7 +1290,7 @@ class UsdSpawner:
                 usd_path = ASSET_LIBRARY.get(asset_key)
 
                 # Use your existing spawn function directly
-                carb.log_warn(f"[UsdSpawner] Step 8: spawn {asset_key} to {spawn_pos}")
+                #carb.log_warn(f"[UsdSpawner] Step 8: spawn {asset_key} to {spawn_pos}")
                 new_prim_path = self._spawn_usd(usd_path, asset_key, spawn_pos, rack_id=rack_id, shelf_row=shelf_row, skip_inventory_update=skip_inventory_update)
                 stage = omni.usd.get_context().get_stage()
                 new_prim = stage.GetPrimAtPath(new_prim_path)
@@ -1299,8 +1300,8 @@ class UsdSpawner:
             # Update loop invariants
             remaining_to_spawn -= quantity_to_spawn_on_shelf
             total_spawned += quantity_to_spawn_on_shelf
-        carb.log_warn("[UsdSpawner] ----------------------------------------------------------------------")
-        carb.log_warn("[UsdSpawner] Restock Step 8 Complete")
+        #carb.log_warn("[UsdSpawner] ----------------------------------------------------------------------")
+        #carb.log_warn("[UsdSpawner] Restock Step 8 Complete")
 
 
         # 9. Final execution report
@@ -1352,8 +1353,8 @@ class UsdSpawner:
                         scaled_x = abs(raw_size[0]) * sx
                         scaled_y = abs(raw_size[1]) * sy
                         scaled_z = abs(raw_size[2]) * sz
-                        carb.log_warn(f"[UsdSpawner] USD Path: {usd_path}, raw_size: {raw_size}")
-                        carb.log_warn(f"[UsdSpawner] Dimensions for {asset_key}: width: {scaled_y}, depth: {scaled_x}, height: {scaled_z}")
+                        #carb.log_warn(f"[UsdSpawner] USD Path: {usd_path}, raw_size: {raw_size}")
+                        #carb.log_warn(f"[UsdSpawner] Dimensions for {asset_key}: width: {scaled_y}, depth: {scaled_x}, height: {scaled_z}")
                         # Map native axes to contextual dimensions: (Width(Y), Depth(X), Height(Z))
                         return (scaled_y, scaled_x, scaled_z)
 
@@ -1920,10 +1921,10 @@ class UsdSpawner:
             world_xf = xf_cache.GetLocalToWorldTransform(target_prim)
             position = Gf.Vec3d(world_xf.ExtractTranslation())
             rotation = world_xf.ExtractRotation()
-            carb.log_warn(
-                f"[UsdSpawner] Replace: world pos={position}  rot={rotation}  "
-                f"from '{target_path}'"
-            )
+            #carb.log_warn(
+            #    f"[UsdSpawner] Replace: world pos={position}  rot={rotation}  "
+            #    f"from '{target_path}'"
+            #)
         except Exception as pos_err:
             carb.log_warn(f"[UsdSpawner] Replace: could not extract world transform: {pos_err}")
 

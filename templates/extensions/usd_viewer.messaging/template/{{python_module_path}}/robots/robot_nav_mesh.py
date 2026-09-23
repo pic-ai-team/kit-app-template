@@ -11,8 +11,18 @@ Provides:
 The store ground plane is X,Y (Z is height / up).  The grid maps world X → columns,
 world Y → rows.  Resolution is configurable (default 10 cm/cell).
 
+All parameters (cell_size, robot_radius, bounds, no-go zones) are expressed in
+**meters**.  This assumes the stage has ``metersPerUnit = 1.0`` — i.e. one scene
+unit equals one meter.  No unit conversion is performed.
+
 If the prim ``/World/Floor`` exists its bounding box is used to determine
 the grid extents; otherwise the full ``/World`` bbox is used with padding.
+
+Scene-level bounds and no-go rectangles (restricted areas, e.g. warehouse
+storage zones the robot must not drive into) are read from ``nav_zones.json``
+(next to this module) on every build.  No-go cells are treated as blocked for
+pathfinding *and* as a C-space inflation source, so the robot body stays out
+of them, not just its center.
 
 Usage:
     mesh = RobotNavMesh(cell_size=0.10, robot_radius=0.30)
@@ -21,7 +31,10 @@ Usage:
 """
 
 import heapq
+import json
 import math
+from collections import deque
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import carb
@@ -30,6 +43,14 @@ import carb
 FREE = 0
 OBSTACLE = 1
 INFLATED = 2  # C-Space inflation zone — blocked for the robot centre
+NO_GO = 3     # Restricted area (e.g. warehouse storage) — blocked + inflation source
+
+# Scene-level nav config (bounds + no-go rectangles), in meters.
+NAV_ZONES_PATH = Path(__file__).parent / "nav_zones.json"
+
+# Prims with an AABB larger than this (m²) will trigger a warning in the console,
+# as they often indicate broken scattered meshes that should be added to the skip list.
+_LARGE_AABB_WARNING_M2 = 10.0
 
 
 class RobotNavMesh:
@@ -38,8 +59,8 @@ class RobotNavMesh:
     def __init__(
         self,
         cell_size: float = 0.10,
-        robot_radius: float = 0.30,
-        floor_z: float = 0.0,
+        robot_radius: float = 0.3,
+        floor_z: float = 0.1,
         scan_height: float = 0.30,
     ):
         """
@@ -64,19 +85,31 @@ class RobotNavMesh:
         self._origin_y = 0.0  # world Y of grid row 0
 
         self._built = False
+        # Generation of the shared base grid this grid data was built in
+        # (stamped by build_obstacles_only).
+        self._base_generation: int = 0
+        # Generation of the shared base grid this view was last adopted from
+        # (0 = never adopted).  Used to detect stale views after a rebuild.
+        self._adopted_generation: int = 0
 
     # ------------------------------------------------------------------
     # Build
     # ------------------------------------------------------------------
 
-    def build_from_stage(
+    def build_obstacles_only(
         self,
         obstacle_prims: Optional[List[str]] = None,
         bounds_min: Optional[Tuple[float, float]] = None,
         bounds_max: Optional[Tuple[float, float]] = None,
     ) -> bool:
         """
-        Scan the USD stage and build the occupancy grid.
+        Scan the USD stage and rasterize obstacles into the grid.
+
+        This produces the *base* grid (FREE / OBSTACLE / NO_GO cells,
+        **no** C-space inflation) and sets grid metadata.  It is intentionally
+        separated from inflation so the expensive stage scan can be performed
+        once and shared across robots of differing footprints — see
+        :func:`get_robot_nav_mesh_for`.
 
         Args:
             obstacle_prims: Explicit list of prim paths to treat as obstacles.
@@ -85,7 +118,13 @@ class RobotNavMesh:
             bounds_min: Optional (x_min, y_min) world bounds override.
             bounds_max: Optional (x_max, y_max) world bounds override.
 
-        Returns True on success.
+        Returns True on success.  ``self._built`` is left False so the grid is
+        not usable for pathfinding until inflation has been applied.
+
+        Grid extents: explicit ``bounds_min/bounds_max`` args > ``nav_zones.json``
+        ``bounds`` > ``/World/Floor`` bbox > ``/World`` bbox fallback.
+        After obstacle rasterization, ``nav_zones.json`` no-go rectangles are
+        rasterized on top (FREE → NO_GO only).
         """
         try:
             import omni.usd
@@ -96,8 +135,10 @@ class RobotNavMesh:
                 carb.log_error("[RobotNavMesh] No stage available")
                 return False
 
+            zones = _load_nav_zones()
+
             # --- Collect obstacle bounding boxes ---
-            boxes: List[Tuple[float, float, float, float]] = []  # (x_min, y_min, x_max, y_max)
+            boxes: List[Tuple[str, float, float, float, float]] = []  # (path, x_min, y_min, x_max, y_max)
 
             if obstacle_prims:
                 prims = [stage.GetPrimAtPath(p) for p in obstacle_prims]
@@ -122,32 +163,53 @@ class RobotNavMesh:
                 if hi[2] < z_lo or lo[2] > z_hi:
                     continue
 
+                area = (hi[0] - lo[0]) * (hi[1] - lo[1])
+                
+                # Warn if the bounding box is huge, indicating a likely broken wall mesh
+                if area > _LARGE_AABB_WARNING_M2:
+                    carb.log_warn(
+                        f"[RobotNavMesh] Suspect AABB size: '{prim.GetPath()}' has an area of {area:.1f} m². "
+                        f"If this blocks the nav mesh improperly, add it to `skip_broken_wall_meshes`."
+                    )
+
                 # Ground plane is X,Y
-                boxes.append((lo[0], lo[1], hi[0], hi[1]))
+                boxes.append((str(prim.GetPath()), lo[0], lo[1], hi[0], hi[1]))
 
             if not boxes:
                 carb.log_warn("[RobotNavMesh] No obstacle geometry found — grid will be fully free")
 
             # --- Determine grid extents ---
+            if not (bounds_min and bounds_max) and zones.get("bounds"):
+                zx_min, zy_min, zx_max, zy_max = zones["bounds"]
+                bounds_min = (zx_min, zy_min)
+                bounds_max = (zx_max, zy_max)
+                carb.log_info(
+                    f"[RobotNavMesh] Using nav_zones.json bounds: "
+                    f"({zx_min},{zy_min})-({zx_max},{zy_max})"
+                )
+
             if bounds_min and bounds_max:
                 world_x_min, world_y_min = bounds_min
                 world_x_max, world_y_max = bounds_max
             else:
                 # Try /World/Floor first — its XY bbox defines the drivable area
                 floor_prim = stage.GetPrimAtPath("/World/Floor")
+                if not (floor_prim and floor_prim.IsValid()):
+                    floor_prim = stage.GetPrimAtPath("/World/floor")
+                    
+                pad = max(2.0, self._robot_radius * 2)  # Generous global padding
                 if floor_prim and floor_prim.IsValid():
                     bbox_cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), ["default", "render"])
                     bbox = bbox_cache.ComputeWorldBound(floor_prim)
                     rng = bbox.ComputeAlignedRange()
                     lo = rng.GetMin()
                     hi = rng.GetMax()
-                    pad = self._robot_radius
                     world_x_min = lo[0] - pad
                     world_y_min = lo[1] - pad
                     world_x_max = hi[0] + pad
                     world_y_max = hi[1] + pad
                     carb.log_info(
-                        f"[RobotNavMesh] Using /World/Floor bounds: "
+                        f"[RobotNavMesh] Using Floor bounds: "
                         f"({world_x_min:.0f},{world_y_min:.0f})-({world_x_max:.0f},{world_y_max:.0f})"
                     )
                 else:
@@ -159,7 +221,6 @@ class RobotNavMesh:
                         rng = bbox.ComputeAlignedRange()
                         lo = rng.GetMin()
                         hi = rng.GetMax()
-                        pad = self._robot_radius * 2
                         world_x_min = lo[0] - pad
                         world_y_min = lo[1] - pad
                         world_x_max = hi[0] + pad
@@ -182,36 +243,204 @@ class RobotNavMesh:
             # --- Rasterize obstacles ---
             self._grid = [[FREE] * self._width for _ in range(self._height)]
 
-            for bx_min, by_min, bx_max, by_max in boxes:
-                c_min = max(0, int((bx_min - self._origin_x) / self._cell_size))
-                c_max = min(self._width - 1, int((bx_max - self._origin_x) / self._cell_size))
-                r_min = max(0, int((by_min - self._origin_y) / self._cell_size))
-                r_max = min(self._height - 1, int((by_max - self._origin_y) / self._cell_size))
+            for prim_path, bx_min, by_min, bx_max, by_max in boxes:
+                # Use math.floor for min and math.ceil for max to ensure we don't bleed extra cells
+                c_min = max(0, int(math.floor((bx_min - self._origin_x) / self._cell_size)))
+                c_max = min(self._width - 1, max(0, int(math.ceil((bx_max - self._origin_x) / self._cell_size)) - 1))
+                r_min = max(0, int(math.floor((by_min - self._origin_y) / self._cell_size)))
+                r_max = min(self._height - 1, max(0, int(math.ceil((by_max - self._origin_y) / self._cell_size)) - 1))
+                
                 for r in range(r_min, r_max + 1):
                     for c in range(c_min, c_max + 1):
                         self._grid[r][c] = OBSTACLE
 
-            # --- C-Space inflation ---
-            inflate_cells = max(1, int(math.ceil(self._robot_radius / self._cell_size)))
-            self._inflate(inflate_cells)
+            # --- Diagnostics: biggest obstacle AABBs + coverage ---
+            grid_area = self._width * self._height
+            obstacle_cells = sum(
+                1 for r in range(self._height) for c in range(self._width)
+                if self._grid[r][c] == OBSTACLE
+            )
+            if grid_area > 0:
+                carb.log_info(
+                    f"[RobotNavMesh] Obstacle base grid rasterized: "
+                    f"{self._width}x{self._height} cells, "
+                    f"obstacle coverage {100.0 * obstacle_cells / grid_area:.1f}% (pre-inflation)"
+                )
+            
+            top_boxes = sorted(
+                (
+                    ((bx_max - bx_min) * (by_max - by_min), prim_path, (bx_min, by_min, bx_max, by_max))
+                    for prim_path, bx_min, by_min, bx_max, by_max in boxes
+                ),
+                key=lambda item: item[0],
+                reverse=True,
+            )[:10]
+            if top_boxes:
+                scene_area = max((world_x_max - world_x_min) * (world_y_max - world_y_min), 1e-9)
+                carb.log_info("[RobotNavMesh] Top 10 obstacle AABBs by area:")
+                for area, p, (bx_min, by_min, bx_max, by_max) in top_boxes:
+                    share = 100.0 * area / scene_area
+                    carb.log_info(
+                        f"    {p}: ({bx_min:.1f},{by_min:.1f})-({bx_max:.1f},{by_max:.1f}) "
+                        f"area={area:.0f} m² ({share:.1f}% of scene)"
+                    )
+                    if share > 25.0:
+                        carb.log_warn(
+                            f"[RobotNavMesh] Suspect giant AABB: {p} covers {share:.1f}% of "
+                            f"the scene — consider adding it to skip_broken_wall_meshes"
+                        )
 
-            self._built = True
-            obstacle_count = sum(
-                1 for r in range(self._height)
-                for c in range(self._width)
-                if self._grid[r][c] != FREE
-            )
-            carb.log_info(
-                f"[RobotNavMesh] Built successfully. "
-                f"Obstacles + inflated: {obstacle_count}/{self._width * self._height} cells"
-            )
+            # --- Rasterize no-go zones (nav_zones.json) ---
+            for zone in zones.get("no_go", []):
+                try:
+                    zx_min, zy_min = zone["x_min"], zone["y_min"]
+                    zx_max, zy_max = zone["x_max"], zone["y_max"]
+                except (KeyError, TypeError):
+                    carb.log_warn(f"[RobotNavMesh] Malformed no-go zone skipped: {zone}")
+                    continue
+                
+                c_min = max(0, int(math.floor((zx_min - self._origin_x) / self._cell_size)))
+                c_max = min(self._width - 1, max(0, int(math.ceil((zx_max - self._origin_x) / self._cell_size)) - 1))
+                r_min = max(0, int(math.floor((zy_min - self._origin_y) / self._cell_size)))
+                r_max = min(self._height - 1, max(0, int(math.ceil((zy_max - self._origin_y) / self._cell_size)) - 1))
+                
+                if c_min > c_max or r_min > r_max:
+                    carb.log_warn(f"[RobotNavMesh] No-go zone '{zone.get('name')}' is outside grid bounds")
+                    continue
+                
+                zone_cells = 0
+                for r in range(r_min, r_max + 1):
+                    for c in range(c_min, c_max + 1):
+                        # Never overwrite physical obstacles — only restrict free floor.
+                        if self._grid[r][c] == FREE:
+                            self._grid[r][c] = NO_GO
+                            zone_cells += 1
+                zone_name = zone.get("name") or "?"
+                carb.log_info(
+                    f"[RobotNavMesh] No-go zone '{zone_name}' rasterized: "
+                    f"{zone_cells} cells ({zx_min},{zy_min})-({zx_max},{zy_max})"
+                )
+
+            self._base_generation = current_base_generation()
+            # A self-built grid is current with the generation it was built in.
+            self._adopted_generation = self._base_generation
             return True
 
         except Exception as e:
-            carb.log_error(f"[RobotNavMesh] build_from_stage failed: {e}")
+            carb.log_error(f"[RobotNavMesh] build_obstacles_only failed: {e}")
             import traceback
             carb.log_error(traceback.format_exc())
             return False
+
+    def apply_inflation(self) -> bool:
+        """
+        Apply C-space inflation for ``self._robot_radius`` to the base grid and
+        mark the grid as built (pathfinding-ready).
+
+        Must be called after :meth:`build_obstacles_only` (or
+        :meth:`_adopt_base_grid`).  Idempotent — re-running on an already
+        inflated grid is safe because inflation only ever promotes FREE cells.
+        """
+        if not self._grid:
+            carb.log_error("[RobotNavMesh] apply_inflation called before obstacles were rasterized")
+            return False
+
+        # --- C-Space inflation ---
+        inflate_cells = int(math.ceil(self._robot_radius / self._cell_size))
+        if inflate_cells > 0:
+            self._inflate(inflate_cells)
+
+        self._built = True
+        obstacle_count = sum(
+            1 for r in range(self._height)
+            for c in range(self._width)
+            if self._grid[r][c] == OBSTACLE
+        )
+        inflated_count = sum(
+            1 for r in range(self._height)
+            for c in range(self._width)
+            if self._grid[r][c] == INFLATED
+        )
+        no_go_count = sum(
+            1 for r in range(self._height)
+            for c in range(self._width)
+            if self._grid[r][c] == NO_GO
+        )
+        carb.log_info(
+            f"[RobotNavMesh] Inflation applied (radius={self._robot_radius}). "
+            f"Obstacles: {obstacle_count}, inflated: {inflated_count}, "
+            f"no-go: {no_go_count} / {self._width * self._height} cells"
+        )
+        self.dump_grid_to_txt()
+        return True
+
+    def build_from_stage(
+        self,
+        obstacle_prims: Optional[List[str]] = None,
+        bounds_min: Optional[Tuple[float, float]] = None,
+        bounds_max: Optional[Tuple[float, float]] = None,
+    ) -> bool:
+        """
+        Scan the stage and build a fully-inflated, pathfinding-ready grid.
+
+        Convenience wrapper: :meth:`build_obstacles_only` + :meth:`apply_inflation`.
+        Kept for callers that want a single self-contained robot (no fleet).
+        """
+        if not self.build_obstacles_only(
+            obstacle_prims=obstacle_prims,
+            bounds_min=bounds_min,
+            bounds_max=bounds_max,
+        ):
+            return False
+        return self.apply_inflation()
+
+    def _adopt_base_grid(self, base: "RobotNavMesh") -> None:
+        """Copy metadata + base (pre-inflation) obstacle cells from *base*.
+
+        Used by :func:`get_robot_nav_mesh_for` so each per-robot view shares the
+        expensive stage scan with the others.  The caller applies its own
+        inflation afterwards.
+        """
+        self._cell_size = base._cell_size
+        # Note: deliberately NOT copying base._robot_radius — the base grid is
+        # built with whichever robot triggered the first scan, but each view
+        # must inflate with its *own* footprint.
+        self._floor_z = base._floor_z
+        self._scan_height = base._scan_height
+        self._width = base._width
+        self._height = base._height
+        self._origin_x = base._origin_x
+        self._origin_y = base._origin_y
+        self._adopted_generation = base._base_generation
+        # Copy OBSTACLE and NO_GO cells; treat everything else as FREE so this
+        # view can apply its own (possibly different) inflation.
+        self._grid = [
+            [
+                OBSTACLE if base._grid[r][c] == OBSTACLE
+                else NO_GO if base._grid[r][c] == NO_GO
+                else FREE
+                for c in range(base._width)
+            ]
+            for r in range(base._height)
+        ]
+
+    def sync_from_stage(self) -> bool:
+        """
+        (Re-)scan the shared stage base grid and adopt it into this view.
+
+        Performs the expensive obstacle scan (once per stage, shared across
+        robots) then re-applies this robot's inflation.  Used both for the
+        explicit "Build Nav Mesh" action and lazily before pathfinding.
+        """
+        base = _ensure_base_grid(
+            cell_size=self._cell_size,
+            robot_radius=self._robot_radius,
+        )
+        if base is None:
+            carb.log_error(f"[RobotNavMesh] Cannot sync view — stage scan failed")
+            return False
+        self._adopt_base_grid(base)
+        return self.apply_inflation()
 
     def _collect_obstacle_prims(self, stage):
         """Collect prims under /World that are likely physical obstacles."""
@@ -224,17 +453,39 @@ class RobotNavMesh:
             return result
 
         # Folders we want to completely ignore
-        skip_prefixes = ("/World/Camera", "/World/Light", "/World/Robots", "/World/Prototypes", "/World/Floor")
+        skip_prefixes = (
+            "/World/Camera", "/World/Light", "/World/Robots",
+            "/World/Prototypes", "/World/Floor", "/World/floor", 
+            "/World/SurroundingArea", "/World/Cars"
+        )
         
-        # Broken meshes that are split across the store which leads to gigantic bounding boxes that mess up the free space calculation.
-        # TODO: Split these meshes properly in the source USD and remove this hack
-        skip_broken_wall_meshes = ("/World/_dstore/wall_02/Mesh_215", "/World/_dstore/Screen/Mesh_203", "/World/_dstore/Shelves_L_01/Mesh_204", "/World/_dstore/wall_01/Mesh_214", "/World/_dstore/wall_02/Mesh_215", "/World/_dstore/wall_03/Mesh_216", "/World/_dstore/ceiling/Mesh_217", "/World/_dstore/Shelves_m_01/Mesh_232", "/World/_dstore/UI_panel02/Mesh_245", "/World/_dstore/Small_Shelves002/Mesh_263", "/World/_dstore/candy_ZB_B_01/Mesh_316")
+        # Broken meshes that are split across the store which leads to gigantic bounding boxes 
+        # that mess up the free space calculation.
+        skip_broken_wall_meshes = (
+            "/World/_dstore/wall_02/Mesh_215", 
+            "/World/_dstore/Screen/Mesh_203", 
+            "/World/_dstore/Shelves_L_01/Mesh_204", 
+            "/World/_dstore/wall_01/Mesh_214", 
+            "/World/_dstore/wall_02/Mesh_215", 
+            "/World/_dstore/wall_03/Mesh_216", 
+            "/World/_dstore/wall_03/Mesh_216_edited", 
+            "/World/_dstore/ceiling/Mesh_217", 
+            "/World/_dstore/Shelves_m_01/Mesh_232", 
+            "/World/_dstore/UI_panel02/Mesh_245", 
+            "/World/_dstore/Small_Shelves002/Mesh_263", 
+            "/World/_dstore/candy_ZB_B_01/Mesh_316", 
+            "/World/_dstore/Store_Shelf/Shelves_L_01/Mesh_204", 
+            "/World/_dstore/Store_Shelf/Shelves_m_01/Mesh_232",
+            "/World/Warehouse/WarehouseEntrance/Wall_East_Top",
+            "/World/Warehouse/WarehouseEntrance/Wall_East_Lintel",
+            "/World/Warehouse/WarehouseEntrance/Wall_East_Bottom",
+        )
         skip_prefixes += skip_broken_wall_meshes
+        
         def traverse_and_collect(prim):
             path_str = str(prim.GetPath())
 
             # 1. PRUNE: If the path starts with a skipped folder, return immediately.
-            # This completely stops the script from looking at any children inside.
             if any(path_str.startswith(s) for s in skip_prefixes):
                 return
 
@@ -258,10 +509,11 @@ class RobotNavMesh:
             return
 
         # Collect all obstacle cell positions first
+        # (NO_GO counts too: the robot *body* must stay out of restricted areas)
         obstacles: List[Tuple[int, int]] = []
         for r in range(self._height):
             for c in range(self._width):
-                if self._grid[r][c] == OBSTACLE:
+                if self._grid[r][c] in (OBSTACLE, NO_GO):
                     obstacles.append((r, c))
 
         # Mark neighbours as INFLATED
@@ -281,8 +533,8 @@ class RobotNavMesh:
 
     def world_to_grid(self, wx: float, wy: float) -> Tuple[int, int]:
         """Convert world (X, Y) → grid (col, row)."""
-        c = int((wx - self._origin_x) / self._cell_size)
-        r = int((wy - self._origin_y) / self._cell_size)
+        c = int(math.floor((wx - self._origin_x) / self._cell_size))
+        r = int(math.floor((wy - self._origin_y) / self._cell_size))
         c = max(0, min(self._width - 1, c))
         r = max(0, min(self._height - 1, r))
         return c, r
@@ -298,6 +550,26 @@ class RobotNavMesh:
         if 0 <= row < self._height and 0 <= col < self._width:
             return self._grid[row][col] == FREE
         return False
+
+    def cell_state_at(self, wx: float, wy: float) -> Optional[int]:
+        """Return the cell state (FREE/OBSTACLE/INFLATED/NO_GO) at world (x, y).
+
+        Returns None if the point is outside the grid.
+        """
+        if not self._grid:
+            return None
+        c, r = self.world_to_grid(wx, wy)
+        # world_to_grid clamps into range, so check the unclamped value instead
+        # to report out-of-grid points as out of grid.
+        uc = int(math.floor((wx - self._origin_x) / self._cell_size))
+        ur = int(math.floor((wy - self._origin_y) / self._cell_size))
+        if not (0 <= uc < self._width and 0 <= ur < self._height):
+            return None
+        return self._grid[r][c]
+
+    def is_no_go(self, wx: float, wy: float) -> bool:
+        """Return True if the world point falls inside a no-go zone."""
+        return self.cell_state_at(wx, wy) == NO_GO
 
     @property
     def is_built(self) -> bool:
@@ -319,8 +591,10 @@ class RobotNavMesh:
         Returns a list of world (X, Y) waypoints, or None if no path exists.
         """
         if not self._built:
-            carb.log_error("[RobotNavMesh] Grid not built — call build_from_stage() first")
-            return None
+            carb.log_info("[RobotNavMesh] Grid not built — lazily syncing from stage")
+            if not self.sync_from_stage():
+                carb.log_error("[RobotNavMesh] Lazy sync_from_stage() failed")
+                return None
 
         sc, sr = self.world_to_grid(*start_world)
         gc, gr = self.world_to_grid(*goal_world)
@@ -379,7 +653,6 @@ class RobotNavMesh:
         if self.is_free(col, row):
             return col, row
 
-        from collections import deque
         visited = set()
         queue = deque([(col, row, 0)])
         visited.add((col, row))
@@ -498,7 +771,8 @@ class RobotNavMesh:
         total = self._width * self._height
         obstacle_count = sum(1 for r in self._grid for c in r if c == OBSTACLE)
         inflated_count = sum(1 for r in self._grid for c in r if c == INFLATED)
-        free_count = total - obstacle_count - inflated_count
+        no_go_count = sum(1 for r in self._grid for c in r if c == NO_GO)
+        free_count = total - obstacle_count - inflated_count - no_go_count
 
         return {
             "built": True,
@@ -510,6 +784,7 @@ class RobotNavMesh:
             "total_cells": total,
             "obstacle_cells": obstacle_count,
             "inflated_cells": inflated_count,
+            "no_go_cells": no_go_count,
             "free_cells": free_count,
         }
 
@@ -517,8 +792,8 @@ class RobotNavMesh:
         """Return the grid for visualization as a flat string.
 
         Each cell is encoded as a single character ('0'=free, '1'=obstacle,
-        '2'=inflated).  This keeps the payload well under the WebRTC 64 KB
-        message limit even for large grids.
+        '2'=inflated, '3'=no-go).  This keeps the payload well under the
+        WebRTC 64 KB message limit even for large grids.
         """
         if not self._built:
             return None
@@ -546,8 +821,170 @@ class RobotNavMesh:
             "step": step,
         }
 
+    def dump_grid_to_txt(self, filename="nav_grid_debug.txt"):
+        """Dumps the full un-downsampled grid to a text file for debugging."""
+        if not self._grid:
+            return
 
-# Singleton
+        # Map state integers to high-contrast ASCII characters
+        char_map = {
+            FREE: ".",       # Empty space
+            OBSTACLE: "█",   # Solid physical obstacle
+            INFLATED: "▒",   # C-space inflation buffer
+            NO_GO: "X"       # Restricted area
+        }
+
+        # Save it right next to the python script
+        out_path = Path(__file__).parent / filename
+        
+        try:
+            with open(out_path, "w", encoding="utf-8") as f:
+                for r in range(self._height):
+                    row_str = "".join(char_map.get(cell, "?") for cell in self._grid[r])
+                    f.write(row_str + "\n")
+            carb.log_warn(f"[RobotNavMesh] Successfully dumped full grid to {out_path}")
+        except Exception as e:
+            carb.log_warn(f"[RobotNavMesh] Failed to dump grid: {e}")
+
+# ---------------------------------------------------------------------------
+# Multi-robot registry
+#
+# One *base* obstacle grid is scanned from the stage and shared by every robot.
+# Each robot then owns a lightweight inflated view sized to its own footprint.
+# If all robots share a radius the views are identical and only one grid is
+# ever rasterized.
+# ---------------------------------------------------------------------------
+
+# Shared, pre-inflation obstacle grid (built once from the stage).
+_base_nav_mesh: Optional[RobotNavMesh] = None
+
+# Per-robot inflated views, keyed by robot_id.
+_nav_meshes: Dict[str, RobotNavMesh] = {}
+
+# Bumped on every base-grid (re)build.  Views carry the generation they were
+# adopted from so callers can detect stale grids and re-sync.
+_base_generation: int = 0
+
+
+def current_base_generation() -> int:
+    """Return the current shared base-grid generation counter."""
+    return _base_generation
+
+
+def _load_nav_zones() -> Dict:
+    """Fresh-read nav_zones.json (bounds + no-go rectangles, in meters).
+
+    No caching: the file is tiny and this only runs on stage scans, so a user
+    edit + "Build Nav Mesh" click always takes effect on every entry path.
+    Missing/invalid file → warn and return safe defaults (empty zones).
+    """
+    defaults: Dict = {"bounds": None, "no_go": []}
+    try:
+        with open(NAV_ZONES_PATH, "r") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("nav_zones.json must be a JSON object")
+
+        bounds = data.get("bounds")
+        if bounds is not None:
+            try:
+                bounds = (
+                    float(bounds["x_min"]), float(bounds["y_min"]),
+                    float(bounds["x_max"]), float(bounds["y_max"]),
+                )
+            except (KeyError, TypeError, ValueError):
+                carb.log_warn(f"[RobotNavMesh] Malformed 'bounds' in nav_zones.json, ignoring")
+                bounds = None
+
+        no_go = data.get("no_go", [])
+        if not isinstance(no_go, list):
+            carb.log_warn("[RobotNavMesh] 'no_go' must be a list, ignoring")
+            no_go = []
+
+        result = {"bounds": bounds, "no_go": no_go}
+        carb.log_info(
+            f"[RobotNavMesh] Loaded nav zones: bounds={'yes' if bounds else 'default'}, "
+            f"{len(no_go)} no-go rectangle(s)"
+        )
+        return result
+    except FileNotFoundError:
+        carb.log_warn(
+            f"[RobotNavMesh] {NAV_ZONES_PATH.name} not found — using default bounds, no zones"
+        )
+    except Exception as e:
+        carb.log_warn(f"[RobotNavMesh] Failed to load {NAV_ZONES_PATH.name}: {e}")
+    return defaults
+
+
+def _ensure_base_grid(
+    cell_size: float = 0.10,
+    robot_radius: float = 0.50,
+) -> Optional[RobotNavMesh]:
+    """Build (once) the shared obstacle base grid from the current stage."""
+    global _base_nav_mesh
+    
+    # Only reuse the base grid if the resolution (cell_size) matches exactly
+    if _base_nav_mesh is not None and math.isclose(_base_nav_mesh._cell_size, cell_size):
+        return _base_nav_mesh
+        
+    base = RobotNavMesh(cell_size=cell_size, robot_radius=robot_radius)
+    if not base.build_obstacles_only():
+        carb.log_error("[RobotNavMesh] Failed to build shared obstacle base grid")
+        return None
+    _base_nav_mesh = base
+    return base
+
+
+def get_robot_nav_mesh_for(
+    robot_id: str,
+    cell_size: float = 0.10,
+    robot_radius: float = 0.50,
+) -> RobotNavMesh:
+    """
+    Get or create the nav-mesh *view* for *robot_id*.
+
+    The view is shared-inflation-ready but **not** built yet: the expensive
+    stage scan happens lazily on first use (``sync_from_stage`` / first
+    pathfind) so creating the fleet at startup does not require a loaded
+    stage.  Cached by ``robot_id`` so repeated calls are free.
+    """
+    mesh = _nav_meshes.get(robot_id)
+    if mesh is not None and math.isclose(mesh._robot_radius, robot_radius):
+        return mesh
+
+    mesh = RobotNavMesh(cell_size=cell_size, robot_radius=robot_radius)
+    _nav_meshes[robot_id] = mesh
+    return mesh
+
+
+def rebuild_nav_meshes() -> None:
+    """Drop the shared base grid and all per-robot views (e.g. stage reload)."""
+    global _base_nav_mesh, _base_generation
+    _base_nav_mesh = None
+    _nav_meshes.clear()
+    _base_generation += 1
+
+
+def rebuild_for(robot_id: str, cell_size: float = 0.10, robot_radius: float = 0.50) -> RobotNavMesh:
+    """
+    Force a fresh stage scan and return a newly-inflated view for *robot_id*.
+
+    Used by the controller's "Build Nav Mesh" action (and after stage
+    changes).  Invalidates the shared base grid, re-scans the stage once,
+    and applies this robot's inflation.
+    """
+    global _base_nav_mesh, _base_generation
+    _base_nav_mesh = None          # force a re-scan of the stage
+    _base_generation += 1          # mark all previously-adopted views as stale
+    _nav_meshes.pop(robot_id, None)
+    mesh = get_robot_nav_mesh_for(robot_id, cell_size=cell_size, robot_radius=robot_radius)
+    mesh.sync_from_stage()
+    return mesh
+
+
+# ---------------------------------------------------------------------------
+# Backward-compatible single-robot accessor
+# ---------------------------------------------------------------------------
 _nav_mesh: Optional[RobotNavMesh] = None
 
 
@@ -555,7 +992,12 @@ def get_robot_nav_mesh(
     cell_size: float = 0.10,
     robot_radius: float = 0.50,
 ) -> RobotNavMesh:
-    """Get or create the singleton navigation mesh."""
+    """
+    Get or create a *single* navigation mesh (legacy single-robot API).
+
+    Preserved for callers that do not go through the fleet.  For multi-robot
+    use prefer :func:`get_robot_nav_mesh_for`.
+    """
     global _nav_mesh
     if _nav_mesh is None:
         _nav_mesh = RobotNavMesh(cell_size=cell_size, robot_radius=robot_radius)

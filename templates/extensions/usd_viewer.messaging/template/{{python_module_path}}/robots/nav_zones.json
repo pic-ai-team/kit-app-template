@@ -1,0 +1,74 @@
+{
+    "_comment": "Scene-level robot navigation config. All coordinates in meters (scene metersPerUnit = 1.0). Fresh-read on every 'Build Nav Mesh'. 'no_go' rectangles are blocked for the robot (incl. body clearance via inflation) but are not physical obstacles.",
+    "bounds": {
+        "x_min": -8,
+        "y_min": -3.5,
+        "x_max": 24,
+        "y_max": 19
+    },
+    "no_go": [
+        {
+            "name": "warehouse-cooling-right",
+            "x_min": 6.9,
+            "y_min": 10.9,
+            "x_max": 8.1,
+            "y_max": 14.7
+        },
+        {
+            "name": "warehouse-cooling-down",
+            "x_min": 5.4,
+            "y_min": 10.9,
+            "x_max": 6.9,
+            "y_max": 12.3
+        },
+        {
+            "name": "warehouse-cooling-left",
+            "x_min": 3.8,
+            "y_min": 10.9,
+            "x_max": 5.4,
+            "y_max": 14.7
+        },
+        {
+            "name": "parking lot",
+            "x_min": 6.5,
+            "y_min": -3.5,
+            "x_max": 24,
+            "y_max": 10.6
+        },
+        {
+            "name": "warehouse-human-area",
+            "x_min": 5.2,
+            "y_min": 16.3,
+            "x_max": 16.2,
+            "y_max": 19
+        },
+        {
+            "name": "warehouse-up-robot-base",
+            "x_min": 16.2,
+            "y_min": 14.1,
+            "x_max": 19.3,
+            "y_max": 19
+        },
+        {
+            "name": "warehouse-pallet-area",
+            "x_min": 19.3,
+            "y_min": 10.6,
+            "x_max": 24,
+            "y_max": 19
+        },
+        {
+            "name": "warehouse-left-robot-base",
+            "x_min": 13.8,
+            "y_min": 10.6,
+            "x_max": 14.8,
+            "y_max": 14.7
+        },
+        {
+            "name": "warehouse-down-robot-base",
+            "x_min": 14.8,
+            "y_min": 10.6,
+            "x_max": 19.3,
+            "y_max": 12.5
+        }
+    ]
+}

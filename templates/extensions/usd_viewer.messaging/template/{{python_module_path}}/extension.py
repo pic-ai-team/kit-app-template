@@ -10,6 +10,9 @@
 
 import asyncio
 
+import omni.ext
+import omni.usd
+
 from .stage_loading import LoadingManager
 from .stage_management import StageManager
 from .custom_messaging import CustomMessageManager  # ADD THIS IMPORT
@@ -17,7 +20,20 @@ from .usd_spawner import _cfg as _usd_cfg
 from .api_server import start_api_server, stop_api_server
 from .cctv_capture import get_cctv_capture
 from .robots.robot_controller import get_robot_controller
-import omni.ext
+import carb
+
+def _stage_is_loaded() -> bool:
+    """Return True only when a real (non-anonymous) USD stage is open.
+
+    The Kit app boots with an empty stage; the UI only later selects a stage
+    and the loading pipeline opens it. USD-dependent components (the robot
+    fleet: prims, cameras, nav geometry) must not be created until that
+    happens.
+    """
+    stage = omni.usd.get_context().get_stage()
+    if stage is None or stage.GetRootLayer().anonymous:
+        return False
+    return True
 
 
 # Any class derived from `omni.ext.IExt` in top level module (defined in
@@ -43,10 +59,40 @@ class Extension(omni.ext.IExt):
         # Start API HTTP server (allows agent backend to capture frames directly)
         asyncio.ensure_future(start_api_server(port=8100))
 
-        # Initialize robot controller (starts update loop)
-        self._robot_controller = get_robot_controller()
-        self._robot_controller.initialize()
-        self._robot_controller.start_camera_stream(backend_url=_usd_cfg.get("backend_url", "http://localhost:8000"))
+        # The robot fleet is USD-dependent, but this extension starts before
+        # any stage has been loaded (the UI selects + loads the stage later).
+        # Defer fleet initialization until the stage event stream reports
+        # OPENED with a non-anonymous root layer — then create all
+        # USD-dependent components exactly once.
+        self._robot_fleet = get_robot_controller()
+        self._robot_init_done = False
+        self._stage_event_sub = omni.usd.get_context().get_stage_event_stream().create_subscription_to_pop(
+            self._on_stage_event
+        )
+        # Covers the case where a stage was already open before this
+        # extension started (e.g. re-activation after on_shutdown).
+        if _stage_is_loaded():
+            self._init_robot_fleet()
+
+    def _on_stage_event(self, event) -> None:
+        """Initialize the robot fleet once, when a real stage has opened."""
+        if self._robot_init_done:
+            return
+        if event.type == int(omni.usd.StageEventType.OPENED) and _stage_is_loaded():
+            self._init_robot_fleet()
+
+    def _init_robot_fleet(self) -> None:
+        """Create the fleet + all per-robot components (once per startup)."""
+        if self._robot_init_done:
+            return
+        self._robot_init_done = True
+        carb.log_info("[Extension] Stage loaded — initializing robot fleet")
+        # Initialize the robot fleet (get_robot_controller() returns the
+        # FleetController — one controller + staggered camera stream per
+        # enabled robot in robot_config.json).
+        backend_url = _usd_cfg.get("backend_url", "http://localhost:8000")
+        self._robot_fleet.set_backend_url(backend_url)
+        self._robot_fleet.init_all(backend_url=backend_url)
 
     def on_shutdown(self):
         """This is called every time the extension is deactivated. It is used to
@@ -65,7 +111,10 @@ class Extension(omni.ext.IExt):
         # Stop API server and cleanup capture resources
         asyncio.ensure_future(stop_api_server())
         get_cctv_capture().shutdown()
-        # Shut down robot controller
-        if self._robot_controller:
-            self._robot_controller.shutdown()
-            self._robot_controller = None
+        # Shut down robot fleet (all per-robot controllers + streams)
+        if self._robot_fleet:
+            self._robot_fleet.shutdown_all()
+            self._robot_fleet = None
+        self._robot_init_done = False
+        if getattr(self, "_stage_event_sub", None):
+            self._stage_event_sub = None

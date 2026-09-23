@@ -22,7 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import carb
 import omni.kit.app
 
-from .robot_nav_mesh import RobotNavMesh, get_robot_nav_mesh
+from .robot_nav_mesh import NO_GO, RobotNavMesh, current_base_generation, get_robot_nav_mesh
 
 
 # ---------------------------------------------------------------------------
@@ -57,8 +57,11 @@ class RobotDriveController:
         robot_prim_path: str = ROBOT_PRIM_PATH,
         move_speed: float = ROBOT_MOVE_SPEED,
         turn_speed: float = ROBOT_TURN_SPEED,
+        nav_mesh: Optional["RobotNavMesh"] = None,
+        robot_id: str = "robot",
     ):
         self._robot_path = robot_prim_path
+        self._robot_id = robot_id
         self._move_speed = move_speed
         self._turn_speed = turn_speed
 
@@ -79,8 +82,8 @@ class RobotDriveController:
         # Callback fired every tick with (x, y, z, yaw) for UI status
         self._on_status: Optional[Callable[[float, float, float, float, str], None]] = None
 
-        # Nav mesh reference (lazy init)
-        self._nav_mesh: Optional[RobotNavMesh] = None
+        # Nav mesh reference (lazy init unless one was injected)
+        self._nav_mesh: Optional[RobotNavMesh] = nav_mesh
 
         # Initial position for reset (stored on first _get_xform_ops call)
         self._initial_position: Optional[Tuple[float, float, float, float, float, float]] = None
@@ -95,7 +98,7 @@ class RobotDriveController:
             return
         update_stream = omni.kit.app.get_app().get_update_event_stream()
         self._update_sub = update_stream.create_subscription_to_pop(
-            self._on_update, name="RobotDriveController"
+            self._on_update, name=f"RobotDriveController_{self._robot_id}"
         )
         carb.log_info("[RobotDrive] Started update subscription")
 
@@ -188,15 +191,28 @@ class RobotDriveController:
             return True
 
         # Lazy-init nav mesh
-        if self._nav_mesh is None:  
+        if self._nav_mesh is None:
             self._nav_mesh = get_robot_nav_mesh(cell_size=0.10, robot_radius=0.50)
-        if not self._nav_mesh.is_built:
-            carb.log_warn("[RobotDrive] Nav mesh not built — driving direct")
-            self._queue_direct_drive(cur_x, cur_y, cur_yaw, x, y, target_yaw)
-            return True
+        if not self._nav_mesh.is_built or \
+                self._nav_mesh._adopted_generation < current_base_generation():
+            # Lazily scan the (shared) stage grid so the first navigation
+            # after startup still path-plans instead of driving direct.
+            # Also re-syncs when a newer shared base grid exists (e.g. the
+            # user rebuilt the nav mesh / edited nav_zones.json).
+            if not self._nav_mesh.sync_from_stage():
+                carb.log_warn("[RobotDrive] Nav mesh not built — driving direct")
+                self._queue_direct_drive(cur_x, cur_y, cur_yaw, x, y, target_yaw)
+                return True
 
         path = self._nav_mesh.find_path((cur_x, cur_y), (x, y))
         if path is None:
+            # Refuse to blind-drive into a no-go zone (e.g. warehouse storage).
+            if self._nav_mesh.cell_state_at(x, y) == NO_GO:
+                carb.log_error(
+                    f"[RobotDrive] Goal ({x:.1f},{y:.1f}) is inside a no-go zone "
+                    f"— refusing direct drive"
+                )
+                return False
             carb.log_warn("[RobotDrive] No path found — attempting direct drive")
             self._queue_direct_drive(cur_x, cur_y, cur_yaw, x, y, target_yaw)
             return True
@@ -552,12 +568,28 @@ class RobotDriveController:
         return len(self._command_queue)
 
 
-# Singleton
-_drive_controller: Optional[RobotDriveController] = None
+# ---------------------------------------------------------------------------
+# Multi-robot registry — one drive controller instance per robot_id.
+# Each instance owns its own command queue and Kit update subscription, so
+# robots move independently in parallel.
+# ---------------------------------------------------------------------------
+_drive_controllers: Dict[str, RobotDriveController] = {}
 
 
-def get_robot_drive_controller(robot_prim_path: str = ROBOT_PRIM_PATH, robot_move_speed: float = ROBOT_MOVE_SPEED, robot_turn_speed: float = ROBOT_TURN_SPEED) -> RobotDriveController:
-    global _drive_controller
-    if _drive_controller is None:
-        _drive_controller = RobotDriveController(robot_prim_path, robot_move_speed, robot_turn_speed)
-    return _drive_controller
+def get_robot_drive_controller(
+    robot_id: str,
+    robot_prim_path: str = ROBOT_PRIM_PATH,
+    robot_move_speed: float = ROBOT_MOVE_SPEED,
+    robot_turn_speed: float = ROBOT_TURN_SPEED,
+    nav_mesh: Optional[RobotNavMesh] = None,
+) -> RobotDriveController:
+    """Get or create the drive controller for *robot_id*."""
+    ctrl = _drive_controllers.get(robot_id)
+    if ctrl is not None:
+        return ctrl
+    ctrl = RobotDriveController(
+        robot_prim_path, robot_move_speed, robot_turn_speed,
+        nav_mesh=nav_mesh, robot_id=robot_id,
+    )
+    _drive_controllers[robot_id] = ctrl
+    return ctrl

@@ -13,7 +13,7 @@ import asyncio
 import base64
 import io
 import time
-from typing import Optional
+from typing import Dict, Optional
 
 import carb
 
@@ -33,7 +33,8 @@ class RobotCamera:
 
     
 
-    def __init__(self, robot_prim_path: str = ROBOT_PRIM_PATH):
+    def __init__(self, robot_id: str = "robot_1", robot_prim_path: str = ROBOT_PRIM_PATH):
+        self.robot_id = robot_id
         self._capturing = False
         self._hydra_texture = None
         self._drawable_sub = None
@@ -55,6 +56,9 @@ class RobotCamera:
         self._last_stream_frame_ts: Optional[float] = None
         self._last_stream_push_ok = False
         self._last_stream_error: Optional[str] = None
+        # Phase offset (seconds) applied before the capture loop's first tick,
+        # used to stagger multiple robots' offscreen renders apart on the GPU.
+        self._stream_phase_offset: float = 0.0
 
     # ------------------------------------------------------------------
     # USD camera prim
@@ -92,7 +96,7 @@ class RobotCamera:
             from carb.eventdispatcher import get_eventdispatcher
 
             ht = create_hydra_texture(
-                name="robot_cam_offscreen",
+                name=f"robot_cam_offscreen_{self.robot_id}",
                 width=self._hydra_size[0],
                 height=self._hydra_size[1],
                 usd_context_name="",
@@ -107,7 +111,7 @@ class RobotCamera:
             self._hydra_texture = ht
 
             self._drawable_sub = get_eventdispatcher().observe_event(
-                observer_name="robot_cam_drawable",
+                observer_name=f"robot_cam_drawable_{self.robot_id}",
                 event_name=GLOBAL_EVENT_DRAWABLE_CHANGED,
                 on_event=self._on_drawable_changed,
                 filter=ht.get_event_key(),
@@ -115,7 +119,7 @@ class RobotCamera:
 
             carb.log_info(
                 f"[RobotCamera] Created HydraTexture "
-                f"{self._hydra_size[0]}x{self._hydra_size[1]}"
+                f"{self._hydra_size[0]}x{self._hydra_size[1]} for robot '{self.robot_id}'"
             )
             return True
         except ImportError as e:
@@ -383,7 +387,8 @@ class RobotCamera:
         width: int = ROBOT_STREAM_WIDTH,
         height: int = ROBOT_STREAM_HEIGHT,
         quality: int = ROBOT_STREAM_QUALITY,
-        robot_id: str = "robot_1"
+        robot_id: str = "robot_1",
+        phase_offset: float = 0.0,
     ) -> None:
         """Configure stream target and capture parameters."""
         if backend_url:
@@ -393,6 +398,7 @@ class RobotCamera:
         self._stream_height = max(64, int(height))
         self._stream_quality = max(1, min(100, int(quality)))
         self._stream_robot_id = robot_id
+        self._stream_phase_offset = max(0.0, float(phase_offset))
 
     def start_backend_stream(self) -> bool:
         """Start continuous robot camera streaming to the backend."""
@@ -479,6 +485,15 @@ class RobotCamera:
             carb.log_info("[RobotCamera] Waiting for stage to settle before creating offscreen render product")
             await self._wait_for_stage_settle()
 
+        # Stagger this robot's first tick so multiple robots' offscreen renders
+        # don't all land on the same frame (smooths GPU load instead of N bursts).
+        if self._stream_phase_offset > 0.0:
+            carb.log_info(
+                f"[RobotCamera] Staggering stream start by {self._stream_phase_offset:.2f}s "
+                f"(robot '{self._stream_robot_id}')"
+            )
+            await asyncio.sleep(self._stream_phase_offset)
+
         while self._stream_running:
             tick_start = time.time()
             try:
@@ -509,7 +524,12 @@ class RobotCamera:
         carb.log_info("[RobotCamera] Backend stream loop stopped")
 
     async def _push_frame_to_backend(self, frame_b64: str) -> None:
-        """Push one frame to backend over HTTP JSON (robust + low-overhead)."""
+        """Push one frame to backend over HTTP JSON (robust + low-overhead).
+
+        Uses a single shared aiohttp session across all robots instead of
+        opening a fresh session per frame (connection churn is expensive with
+        many concurrent streams).
+        """
         payload = {
             "robot_id": self._stream_robot_id,
             "timestamp": time.time(),
@@ -523,15 +543,14 @@ class RobotCamera:
         try:
             import aiohttp
 
-            timeout = aiohttp.ClientTimeout(total=5.0)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, json=payload) as response:
-                    if response.status != 200:
-                        text = await response.text()
-                        self._last_stream_push_ok = False
-                        self._last_stream_error = f"backend push failed ({response.status}): {text}"
-                        carb.log_warn(f"[RobotCamera] {self._last_stream_error}")
-                        return
+            session = _get_shared_http_session()
+            async with session.post(url, json=payload) as response:
+                if response.status != 200:
+                    text = await response.text()
+                    self._last_stream_push_ok = False
+                    self._last_stream_error = f"backend push failed ({response.status}): {text}"
+                    carb.log_warn(f"[RobotCamera] {self._last_stream_error}")
+                    return
 
             self._last_stream_push_ok = True
             self._last_stream_error = None
@@ -658,12 +677,39 @@ def _reencode_jpeg(b64_jpeg: str, quality: int) -> Optional[str]:
         return b64_jpeg
 
 
-# Singleton
-_robot_camera: Optional[RobotCamera] = None
+# ---------------------------------------------------------------------------
+# Shared HTTP session (one connection pool for all robot streams)
+# ---------------------------------------------------------------------------
+_shared_http_session = None
 
 
-def get_robot_camera(robot_prim_path: str = ROBOT_PRIM_PATH) -> RobotCamera:
-    global _robot_camera
-    if _robot_camera is None:
-        _robot_camera = RobotCamera(robot_prim_path=robot_prim_path)
-    return _robot_camera
+def _get_shared_http_session():
+    """Lazily create a single aiohttp session shared by every robot camera."""
+    global _shared_http_session
+    if _shared_http_session is None or _shared_http_session.closed:
+        import aiohttp
+        _shared_http_session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=5.0),
+        )
+    return _shared_http_session
+
+
+# ---------------------------------------------------------------------------
+# Multi-robot registry — one camera instance per robot_id.
+# Each owns a uniquely-named offscreen HydraTexture, so multiple robots can
+# render and stream concurrently without colliding.
+# ---------------------------------------------------------------------------
+_robot_cameras: Dict[str, RobotCamera] = {}
+
+
+def get_robot_camera(
+    robot_id: str = "robot_1",
+    robot_prim_path: str = ROBOT_PRIM_PATH,
+) -> RobotCamera:
+    """Get or create the camera for *robot_id*."""
+    cam = _robot_cameras.get(robot_id)
+    if cam is not None:
+        return cam
+    cam = RobotCamera(robot_id=robot_id, robot_prim_path=robot_prim_path)
+    _robot_cameras[robot_id] = cam
+    return cam
