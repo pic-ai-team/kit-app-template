@@ -196,7 +196,7 @@ class APIServer:
 
         Query params:
             route (required): Name of a robot_shelf_analysis_* route.
-            tolerance_cm (optional): Row clustering tolerance (default 8.0).
+            tolerance_m (optional): Row clustering tolerance (default 0.08).
             model (optional): Vision model — "qwen" (default) or "cosmos".
 
         Returns JSON with per-rack analysis including rack_id, rack_name,
@@ -211,7 +211,7 @@ class APIServer:
                 status=400,
             )
 
-        tolerance_cm = float(request.query.get("tolerance_cm", "8.0"))
+        tolerance_m = float(request.query.get("tolerance_m", "0.08"))
         model = request.query.get("model", "qwen")
 
         try:
@@ -230,7 +230,7 @@ class APIServer:
                 )
 
             result = await mgr._run_automatic_shelf_analysis(
-                route, {"tolerance_cm": tolerance_cm, "model": model}
+                route, {"tolerance_m": tolerance_m, "model": model}
             )
 
             if not result or not result.get("success"):

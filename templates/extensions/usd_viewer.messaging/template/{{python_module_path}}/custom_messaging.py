@@ -979,7 +979,7 @@ class CustomMessageManager:
         import json as _json
         import urllib.request as _urllib
 
-        tolerance  = float(payload.get("tolerance_cm", 8.0))
+        tolerance  = float(payload.get("tolerance_m", 0.08))
         model      = payload.get("model", "qwen")
         asset_keys = payload.get("asset_keys")  # pre-filled → skip vision (refresh mode)
         product_info: dict = payload.get("product_info") or {}
@@ -1081,7 +1081,7 @@ class CustomMessageManager:
                 "shelf_rows": shelf_rows,
                 "asset_keys":   list(all_rows.keys()),
                 "thumbnail":    thumbnail_b64,
-                "tolerance_cm": tolerance,
+                "tolerance_m": tolerance,
                 "stock":        total_stock,
                 "initial_stock": total_initial_stock,
                 "stock_level":  round(total_stock / total_initial_stock, 2) if total_initial_stock > 0 else 0.0,
@@ -1169,7 +1169,7 @@ class CustomMessageManager:
         import json as _json
         import urllib.request as _urllib
 
-        tolerance = float(payload.get("tolerance_cm", 8.0))
+        tolerance = float(payload.get("tolerance_m", 0.08))
         model = payload.get("model", "qwen")
 
         # Robot camera resolution — frame for shelf analysis

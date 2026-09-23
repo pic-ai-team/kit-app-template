@@ -2313,7 +2313,7 @@ class UsdSpawner:
         get_eventdispatcher().dispatch_event("detectShelfRowsResponse", payload=payload)
 
     def detect_rows_for_key(
-        self, filter_key: str | None, tolerance: float = 8.0
+        self, filter_key: str | None, tolerance_m: float = 0.08
     ) -> dict:
         """
         Core shelf-row detection for a single asset_key (or all assets if None).
@@ -2323,7 +2323,6 @@ class UsdSpawner:
         stage = omni.usd.get_context().get_stage()
         if not stage:
             return None
-
         up_axis  = self._detect_up_axis()
         up_idx   = 2 if up_axis == "Z" else 1
         xf_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
@@ -2352,7 +2351,7 @@ class UsdSpawner:
                 filtered_floors.append((str(prim.GetPath()), h))
 
         if not filtered_floors:
-            return {"up_axis": up_axis, "tolerance_cm": tolerance,
+            return {"up_axis": up_axis, "tolerance_m": tolerance_m,
                     "row_count": 0, "asset_key": filter_key or "all", "rows": []}
 
         ref_rows: list[tuple[float, int]] = []
@@ -2369,9 +2368,10 @@ class UsdSpawner:
             if not ref_rows:
                 return None
             nearest_z, nearest_row = min(ref_rows, key=lambda t: abs(t[0] - h))
-            return nearest_row if abs(nearest_z - h) <= tolerance * 4 else None
+            return nearest_row if abs(nearest_z - h) <= tolerance_m * 4 else None
 
-        clusters = _gap_cluster(filtered_floors, tolerance)
+
+        clusters = _gap_cluster(filtered_floors, tolerance_m)
         clusters.sort(key=lambda g: g[0][1], reverse=True)
 
         rows = []
@@ -2389,7 +2389,7 @@ class UsdSpawner:
 
         return {
             "up_axis":      up_axis,
-            "tolerance_cm": tolerance,
+            "tolerance_m": tolerance_m,
             "row_count":    len(rows),
             "asset_key":    filter_key or "all",
             "rows":         rows,
@@ -2398,7 +2398,7 @@ class UsdSpawner:
     def _on_detect_shelf_rows(self, event) -> None:
         """Handle detectShelfRowsRequest — resolve filter_key, detect, save, respond."""
         payload   = dict(event.payload)
-        tolerance = float(payload.get("tolerance_cm", 8.0))
+        tolerance_m = float(payload.get("tolerance_m", 0.08))
         sel_path  = payload.get("selected_prim_path", None)
 
         filter_key: str | None = None
@@ -2411,7 +2411,7 @@ class UsdSpawner:
                 f"{'filtering to ' + repr(filter_key) if filter_key else 'scanning all (no key for ' + repr(sel_name) + ')'}"
             )
 
-        result = self.detect_rows_for_key(filter_key, tolerance)
+        result = self.detect_rows_for_key(filter_key, tolerance_m)
 
         if result is None:
             self._reply_shelf_rows({"error": "No stage loaded", "rows": []})
