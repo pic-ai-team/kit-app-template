@@ -1,14 +1,47 @@
 {
   "_comment": "Edit this file to configure paths for your environment. Do not rename keys.",
-
-  "usd_base":   "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/assets/usd",
+  "usd_base": "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/assets/usd",
   "usd_assets": "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/assets/usd",
-
   "backend_url": "http://localhost:8000",
-
-  "inventory_file":   "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/asset_list_shop_already.json",
+  "inventory_file": "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/asset_list_shop_already.json",
   "stage_prims_file": "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/stage_prims.json",
-  "shelf_rows_file":  "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/shelf_rows.json",
-
-  "incident_spawn_zones": [[-0.8, -0.20, -2.00, 10.00], [-6.20, -5.10, -1.80, 14.00]]
+  "shelf_rows_file": "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/shelf_rows.json",
+  "incident_spawn_zones": [
+    [-0.8, -0.2, -2.0, 10.0],
+    [-6.2, -5.1, -1.8, 14.0]
+  ],
+  "_warehouse_comment": "Warehouse crate slots. All positions are [x, y, z] in world meters, Z-up (same convention as the stage). 'dock' = loading-dock pallet stack, 'normal' = ambient section rack, 'cooling' = refrigerated section. The backend numeric caps (WarehouseConfig) bind first; slots are the physical safety net. Refine by measuring in Kit if the scene geometry differs.",
+  "crate_capacity": 10,
+  "warehouse_crate_rotations": {
+    "dock": 90
+  },
+  "warehouse_robot_prim_path": "/World/Robots/ridgeback_franka",
+  "warehouse_crate_usd_file": "crate.usdz",
+  "warehouse_customer_usd_files": ["customer_male1.usdz"],
+  "warehouse_crate_slots": {
+    "dock": [
+      [21.50, 14.32, 0.14], [21.50, 13.75, 0.14], [21.06, 14.32, 0.14], [21.06, 13.75, 0.14],
+      [21.50, 14.32, 0.56], [21.50, 13.75, 0.56], [21.06, 14.32, 0.56], [21.06, 13.75, 0.56],
+      [21.50, 14.32, 0.98], [21.50, 13.75, 0.98], [21.06, 14.32, 0.98], [21.06, 13.75, 0.98],
+      [21.50, 12.52, 0.14], [21.50, 11.95, 0.14], [21.06, 12.52, 0.14], [21.06, 11.95, 0.14],
+      [21.50, 12.52, 0.56], [21.50, 11.95, 0.56], [21.06, 12.52, 0.56], [21.06, 11.95, 0.56],
+      [21.50, 12.52, 0.98], [21.50, 11.95, 0.98], [21.06, 12.52, 0.98], [21.06, 11.95, 0.98]
+    ],
+    "normal": [
+      [13.5, 14.4, 0.10], [13.5, 13.96, 0.10], [13.5, 13.52, 0.10], [13.5, 13.08, 0.10], [13.5, 12.64, 0.10],
+      [13.5, 14.4, 0.52], [13.5, 13.96, 0.52], [13.5, 13.52, 0.52], [13.5, 13.08, 0.52], [13.5, 12.64, 0.52],
+      [13.5, 14.4, 1.20], [13.5, 13.96, 1.20], [13.5, 13.52, 1.20], [13.5, 13.08, 1.20], [13.5, 12.64, 1.20],
+      [13.5, 14.4, 1.62], [13.5, 13.96, 1.62], [13.5, 13.52, 1.62], [13.5, 13.08, 1.62], [13.5, 12.64, 1.62],
+      [11.3, 14.4, 0.10], [11.3, 13.96, 0.10], [11.3, 13.52, 0.10], [11.3, 13.08, 0.10], [11.3, 12.64, 0.10],
+      [11.3, 14.4, 0.52], [11.3, 13.96, 0.52], [11.3, 13.52, 0.52], [11.3, 13.08, 0.52], [11.3, 12.64, 0.52],
+      [11.3, 14.4, 1.20], [11.3, 13.96, 1.20], [11.3, 13.52, 1.20], [11.3, 13.08, 1.20], [11.3, 12.64, 1.20],
+      [11.3, 14.4, 1.62], [11.3, 13.96, 1.62], [11.3, 13.52, 1.62], [11.3, 13.08, 1.62], [11.3, 12.64, 1.62],
+      [9.10, 14.4, 0.10], [9.10, 13.96, 0.10], [9.10, 13.52, 0.10], [9.10, 13.08, 0.10], [9.10, 12.64, 0.10],
+      [9.10, 14.4, 0.52], [9.10, 13.96, 0.52], [9.10, 13.52, 0.52], [9.10, 13.08, 0.52], [9.10, 12.64, 0.52],
+      [9.10, 14.4, 1.20], [9.10, 13.96, 1.20], [9.10, 13.52, 1.20], [9.10, 13.08, 1.20], [9.10, 12.64, 1.20],
+      [9.10, 14.4, 1.62], [9.10, 13.96, 1.62], [9.10, 13.52, 1.62], [9.10, 13.08, 1.62], [9.10, 12.64, 1.62]
+    ],
+    "cooling": []
+  },
+  "warehouse_crate_size": [0.55, 0.4, 0.4]
 }
