@@ -39,6 +39,7 @@ from .robot_drive_controller import (
     get_robot_drive_controller,
 )
 from .robot_camera import RobotCamera, get_robot_camera
+from ..api_server import backend_url
 
 # Prefix used to identify robot nav presets / routes
 ROBOT_PREFIX = "robot_"
@@ -174,7 +175,7 @@ class RobotController:
         # Camera (per-robot instance with a uniquely-named offscreen render)
         self._camera = get_robot_camera(robot_id=self.robot_id, robot_prim_path=robot_prim_path)
         self._camera.configure_backend_stream(
-            backend_url="http://localhost:8000",
+            backend_url=backend_url(),
             fps=self.config.get("robot_stream_fps", 0.5),
             width=self.config.get("robot_stream_width", 300),
             height=self.config.get("robot_stream_height", 300),
@@ -228,11 +229,11 @@ class RobotController:
         self._ensure_initialized()
         return self._camera.get_stream_status()
     
-    def start_camera_stream(self, backend_url: str = None, phase_offset: float = 0.0) -> Dict[str, Any]:
+    def start_camera_stream(self, phase_offset: float = 0.0) -> Dict[str, Any]:
         """Start continuous robot camera streaming (per-robot on/off switch)."""
         self._ensure_initialized()
         self._camera.configure_backend_stream(
-            backend_url=backend_url or "http://localhost:8000",
+            backend_url=backend_url(),
             fps=self.config.get("robot_stream_fps", 0.5),
             width=self.config.get("robot_stream_width", 300),
             height=self.config.get("robot_stream_height", 300),
@@ -511,6 +512,10 @@ class RobotController:
     # ------------------------------------------------------------------
     # Robot status
     # ------------------------------------------------------------------
+
+    def is_busy(self) -> bool:
+        """True while a route is in progress or the drive is still moving/queued."""
+        return bool(self._navigating_route or (self._drive and not self._drive.is_idle))
 
     def get_status(self) -> Dict[str, Any]:
         """Return current robot state for the UI."""

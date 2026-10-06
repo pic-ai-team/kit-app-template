@@ -14,11 +14,22 @@ import logging
 from typing import Optional
 import omni.kit.app
 import carb
+import os
 
 # Default port — can be overridden via /app/cctv/port setting
 DEFAULT_PORT = 8100
 
 logger = logging.getLogger(__name__)
+
+
+_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "usd_config.json")
+def backend_url() -> str:
+    try:
+        with open(_CONFIG_PATH) as f:
+            return json.load(f).get("backend_url", "http://localhost:8000").rstrip("/")
+    except Exception:
+        return "http://localhost:8000"
+
 
 
 class APIServer:
@@ -42,7 +53,8 @@ class APIServer:
 
 
         POST /simulation/incident        — spawn an incident
-        POST /simulation/buy             — simulate someone buying items in the store
+        POST /sim/events                 — backend pushes sequenced visual events (customers, deliveries); Kit acks
+        POST /sim/task                   — backend hands a robot task to Kit (Tier 2); Kit reports back via /api/sim/event
         POST /simulation/restock         — simulate a delivery truck restocking the store
                                            (also used for initial store population)
 
@@ -86,9 +98,10 @@ class APIServer:
         app.router.add_get("/health", self._handle_health)
         app.router.add_post("/simulation/incident", self._handle_spawn_incident)
         app.router.add_delete("/simulation/incident", self._handle_resolve_incident)
-        app.router.add_post("/simulation/buy", self._handle_buy_product)
         app.router.add_post("/simulation/restock", self._handle_restock_product)
         app.router.add_post("/store/populate-complete", self._handle_store_populated)
+        app.router.add_post("/sim/task", self._handle_sim_task)
+        app.router.add_post("/sim/events", self._handle_sim_events)
 
         self._runner = web.AppRunner(app)
         await self._runner.setup()
@@ -569,42 +582,6 @@ class APIServer:
             return web.json_response({"success": False, "error": str(e)}, status=500)
 
 
-    async def _handle_buy_product(self, request):
-        """Remove a given quantity of a product from the store"""
-        from aiohttp import web
-        try:
-            data = await request.json()
-            asset_key = data.get("asset_key", "").strip()
-            quantity = data.get("quantity", 1)
-
-            # Get custom messaging object
-            mgr = None
-            try:
-                from . import custom_messaging as _cm_mod
-                mgr = getattr(_cm_mod, '_manager_instance', None)
-            except Exception:
-                pass
-
-            if mgr is None:
-                return web.json_response(
-                    {"error": "CustomMessageManager not available", "routes": {}, "count": 0},
-                    status=503,
-                )
-            qty_removed = 0
-            for i in range(quantity):
-                success, info = mgr._usd_spawner._delete_usd(asset_key)
-                if success:
-                    qty_removed += 1
-            success = True if qty_removed > 0 else False
-            return web.json_response({"success": success, "qty_removed": qty_removed})
-        except Exception as e:
-            carb.log_error(f"[APIServer] Buy Products Error: {e}")
-            return web.json_response(
-                {"success": False, "error": f"Buying products failed: {e}", "qty_removed": 0},
-                status=500,
-            )
-
-
     async def _handle_restock_product(self, request):
         """Spawm a given quantity of a product in the store"""
         from aiohttp import web
@@ -638,6 +615,33 @@ class APIServer:
                 status=500,
             )
 
+
+    async def _handle_sim_task(self, request):
+        """Tier 2: accept a robot task {task_id, kind, sku, qty, storage}. Always 200; failures are reported
+        to the backend asynchronously as task_blocked so the sim never errors on a bad task."""
+        from aiohttp import web
+        from .sim.sim_sync import get_sim_sync
+
+        sync = get_sim_sync()
+        if sync is None:
+            return web.json_response({"accepted": False, "error": "sim sync not running"}, status=503)
+        sync.submit(await request.json())
+        return web.json_response({"accepted": True})
+
+    async def _handle_sim_events(self, request):
+        """Tier 2: backend pushes a batch of sequenced visual events; we apply, render a frame, then ack."""
+        from aiohttp import web
+        from .sim.sim_sync import get_sim_sync
+
+        sync = get_sim_sync()
+        if sync is None:
+            return web.json_response({"ok": False, "error": "sim sync not running"}, status=503)
+        try:
+            ok = await sync.apply_events((await request.json()).get("events", []))
+            return web.json_response({"ok": ok})
+        except Exception as e:
+            carb.log_error(f"[APIServer] sim events error: {e}")
+            return web.json_response({"ok": False, "error": str(e)}, status=500)
 
     async def _handle_store_populated(self, request):
         """Spawm a given quantity of a product in the store"""

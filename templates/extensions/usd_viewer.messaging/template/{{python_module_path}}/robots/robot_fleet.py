@@ -51,7 +51,6 @@ class FleetController:
     def __init__(self) -> None:
         self._robots: Dict[str, RobotController] = {}
         self._stagger_sec: float = _DEFAULT_STAGGER_SEC
-        self._backend_url: str = "http://localhost:8000"
         # Set once init_all has completed successfully for the current stage.
         # init_all is called from several places (extension on stage-open,
         # the messaging layer's lazy _init_robot on every robot command, the
@@ -205,7 +204,6 @@ class FleetController:
             # offscreen renders are spread across time.
             try:
                 ctrl.start_camera_stream(
-                    backend_url=self._backend_url,
                     phase_offset=idx * self._stagger_sec,
                 )
             except Exception as e:
@@ -242,7 +240,7 @@ class FleetController:
         ctrl = self.resolve(robot_id)
         if ctrl is None:
             return {"ok": False, "error": "No robot available"}
-        return ctrl.start_camera_stream(backend_url=self._backend_url)
+        return ctrl.start_camera_stream()
 
     def stop_robot_stream(self, robot_id: Optional[str] = None) -> Dict[str, Any]:
         """Turn a single robot's camera stream off (other robots keep streaming)."""

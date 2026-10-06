@@ -17,6 +17,7 @@ from typing import Dict, Optional
 
 import carb
 
+from ..api_server import backend_url
 from .robot_drive_controller import (
     ROBOT_PRIM_PATH,
 )
@@ -46,7 +47,7 @@ class RobotCamera:
         # Continuous robot camera stream (Kit -> backend)
         self._stream_task: Optional[asyncio.Task] = None
         self._stream_running = False
-        self._stream_backend_url = "http://localhost:8000"
+        self._stream_backend_url = backend_url()
         self._stream_robot_id = "robot_1"
         self._stream_width = ROBOT_STREAM_WIDTH
         self._stream_height = ROBOT_STREAM_HEIGHT
