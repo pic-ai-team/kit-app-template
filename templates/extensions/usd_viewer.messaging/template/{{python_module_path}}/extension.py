@@ -19,6 +19,7 @@ from .custom_messaging import CustomMessageManager  # ADD THIS IMPORT
 from .usd_spawner import _cfg as _usd_cfg
 from .api_server import start_api_server, stop_api_server
 from .cctv_capture import get_cctv_capture
+from .sim.sim_sync import SimSync
 from .robots.robot_controller import get_robot_controller
 import carb
 
@@ -55,6 +56,10 @@ class Extension(omni.ext.IExt):
         # Expose manager instance for the API server to access
         from . import custom_messaging as _cm_mod
         _cm_mod._manager_instance = self._custom_manager
+
+        # Tier 2 sync: pull backend sim state onto the stage, execute pushed robot tasks
+        self._sim_sync = SimSync(lambda: getattr(self._custom_manager, "_usd_spawner", None))
+        self._sim_sync.start()
 
         # Start API HTTP server (allows agent backend to capture frames directly)
         asyncio.ensure_future(start_api_server(port=8100))
@@ -108,6 +113,9 @@ class Extension(omni.ext.IExt):
         if self._custom_manager:
             self._custom_manager.on_shutdown()
             self._custom_manager = None
+        if getattr(self, "_sim_sync", None):
+            self._sim_sync.stop()
+            self._sim_sync = None
         # Stop API server and cleanup capture resources
         asyncio.ensure_future(stop_api_server())
         get_cctv_capture().shutdown()
