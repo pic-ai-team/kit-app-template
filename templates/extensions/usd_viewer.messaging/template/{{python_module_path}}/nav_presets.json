@@ -1,93 +1,247 @@
 {
   "start": {
-    "location": [
-      -0.6424611,
-      -2.0461234999999998,
-      1.9447290000000002
-    ],
-    "rotation": [
-      80.31490380011977,
-      0.10017842745035847,
-      0.43399673513639875
-    ],
+    "location": [-0.6424611, -2.0461234999999998, 1.9447290000000002],
+    "rotation": [80.31490380011977, 0.10017842745035847, 0.43399673513639875],
     "description": "start"
   },
   "coconut_water": {
-    "location": [
-      -6.036593851549262,
-      16.226953737259954,
-      1.32026299689495
-    ],
-    "rotation": [
-      86.80848693847658,
-      0.10017842799425127,
-      -94.37071228027344
-    ],
+    "location": [-6.036593851549262, 16.226953737259954, 1.32026299689495],
+    "rotation": [86.80848693847658, 0.10017842799425127, -94.37071228027344],
     "description": "coconut water"
   },
   "coffee_machine": {
-    "location": [
-      3.4664811056828535,
-      5.775242271632544,
-      2.304247588182296
-    ],
-    "rotation": [
-      76.25558471679689,
-      0.10017842799425128,
-      -6.514422416687013
-    ],
+    "location": [3.4664811056828535, 5.775242271632544, 2.304247588182296],
+    "rotation": [76.25558471679689, 0.10017842799425128, -6.514422416687013],
     "description": "coffee machine"
   },
   "cheetos": {
-    "location": [
-      -3.1874268223134123,
-      7.823119322064731,
-      1.6616356925000404
-    ],
-    "rotation": [
-      69.09728240966797,
-      0.10017842799425128,
-      -1.776652455329895
-    ],
+    "location": [-3.1874268223134123, 7.823119322064731, 1.6616356925000404],
+    "rotation": [69.09728240966797, 0.10017842799425128, -1.776652455329895],
     "description": "cheetos"
   },
   "outside": {
-    "location": [
-      0.4390410588706327,
-      -16.76693450905294,
-      2.319160291923764
-    ],
-    "rotation": [
-      86.54337310791017,
-      0.10017842799425129,
-      2.302276849746705
-    ],
+    "location": [0.4390410588706327, -16.76693450905294, 2.319160291923764],
+    "rotation": [86.54337310791017, 0.10017842799425129, 2.302276849746705],
     "description": "outside"
   },
   "pringles": {
-    "location": [
-      -4.338443909125817,
-      7.888048224993478,
-      1.5253619348022105
-    ],
-    "rotation": [
-      72.32945251464845,
-      0.10017842799425128,
-      -0.5884832143783569
-    ],
+    "location": [-4.338443909125817, 7.888048224993478, 1.5253619348022105],
+    "rotation": [72.32945251464845, 0.10017842799425128, -0.5884832143783569],
     "description": "pringles"
   },
-  "fsd": {
-    "location": [
-      2.7429898586917747,
-      7.784572323551389,
-      1.5129770798465694
-    ],
-    "rotation": [
-      73.56793975830078,
-      0.10017842799425128,
-      0.7602667808532717
-    ],
-    "description": "fsd"
+  "robot_warehouse_dock": {
+    "location": [18.155613121550935, 13.332147576341962, 1.8838951709484708],
+    "rotation": [87.21119689941408, 0.10017842799425128, -89.41402435302734],
+    "description": "robot_warehouse_dock"
+  },
+  "robot_warehouse_normal1": {
+    "location": [12.27948483819465, 13.517127660957748, 2.1599258231016436],
+    "rotation": [83.9574966430664, 0.10017842799425128, 177.49554443359375],
+    "description": "robot_warehouse_normal1"
+  },
+  "robot_warehouse_normal2": {
+    "location": [10.2127000717392, 13.46962949718542, 2.14110287679018],
+    "rotation": [83.70706939697266, 0.10017842799425128, 179.93304443359375],
+    "description": "robot_warehouse_normal2"
+  },
+  "robot_warehouse_cooling": {
+    "location": [6.171794192588886, 13.200181401825095, 0.5870108192577664],
+    "rotation": [93.23811340332031, 0.10017842799425128, 178.8343963623047],
+    "description": "robot_warehouse_cooling"
+  },
+  "robot_warehouse_restock_ahq_seafood_noodle": {
+    "location": [-4.0, 8.5, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_ahq_seafood_noodle"
+  },
+  "robot_warehouse_restock_ahq_red_pepper_noodle": {
+    "location": [-4.0, 8.5, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_ahq_red_pepper_noodle"
+  },
+  "robot_warehouse_restock_grab_beef_veg_noodle": {
+    "location": [-4.0, 8.5, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_grab_beef_veg_noodle"
+  },
+  "robot_warehouse_restock_grab_pork_spinach_noodle": {
+    "location": [-4.0, 8.5, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_grab_pork_spinach_noodle"
+  },
+  "robot_warehouse_restock_manhan_beef_noodles": {
+    "location": [-2.7, 8.5, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_manhan_beef_noodles"
+  },
+  "robot_warehouse_restock_yidu_beef_noodle": {
+    "location": [-4.0, 8.5, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_yidu_beef_noodle"
+  },
+  "robot_warehouse_restock_weili_soybean_noodle": {
+    "location": [-2.7, 8.5, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_weili_soybean_noodle"
+  },
+  "robot_warehouse_restock_uni_minced_meat_noodle": {
+    "location": [-4.0, 8.5, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_uni_minced_meat_noodle"
+  },
+  "robot_warehouse_restock_double_bang_satay_noodle": {
+    "location": [-2.7, 8.5, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_double_bang_satay_noodle"
+  },
+  "robot_warehouse_restock_ufc_coconut_water": {
+    "location": [-5.9, 16.0, 0.0],
+    "rotation": [0, 0, 180],
+    "description": "robot_warehouse_restock_ufc_coconut_water"
+  },
+  "robot_warehouse_restock_afternoon_jasmine_tea": {
+    "location": [-5.9, 16.0, 0.0],
+    "rotation": [0, 0, 180],
+    "description": "robot_warehouse_restock_afternoon_jasmine_tea"
+  },
+  "robot_warehouse_restock_lipton_milktea": {
+    "location": [-5.9, 16.0, 0.0],
+    "rotation": [0, 0, 180],
+    "description": "robot_warehouse_restock_lipton_milktea"
+  },
+  "robot_warehouse_restock_agv_milk_oat": {
+    "location": [-5.9, 16.0, 0.0],
+    "rotation": [0, 0, 180],
+    "description": "robot_warehouse_restock_agv_milk_oat"
+  },
+  "robot_warehouse_restock_freshdel_coco_tea": {
+    "location": [-5.9, 16.0, 0.0],
+    "rotation": [0, 0, 180],
+    "description": "robot_warehouse_restock_freshdel_coco_tea"
+  },
+  "robot_warehouse_restock_fuhang_soymilk": {
+    "location": [-5.9, 16.0, 0.0],
+    "rotation": [0, 0, 180],
+    "description": "robot_warehouse_restock_fuhang_soymilk"
+  },
+  "robot_warehouse_restock_kuangchuan_black_soymilk": {
+    "location": [-5.9, 16.0, 0.0],
+    "rotation": [0, 0, 180],
+    "description": "robot_warehouse_restock_kuangchuan_black_soymilk"
+  },
+  "robot_warehouse_restock_lipton_iced_tea": {
+    "location": [-5.9, 16.0, 0.0],
+    "rotation": [0, 0, 180],
+    "description": "robot_warehouse_restock_lipton_iced_tea"
+  },
+  "robot_warehouse_restock_quaker_soymilk_oat": {
+    "location": [-5.9, 16.0, 0.0],
+    "rotation": [0, 0, 180],
+    "description": "robot_warehouse_restock_quaker_soymilk_oat"
+  },
+  "robot_warehouse_restock_heysong_fin_drink": {
+    "location": [-5.9, 16.0, 0.0],
+    "rotation": [0, 0, 180],
+    "description": "robot_warehouse_restock_heysong_fin_drink"
+  },
+  "robot_warehouse_restock_supersup_sports_drink": {
+    "location": [-5.9, 16.0, 0.0],
+    "rotation": [0, 0, 180],
+    "description": "robot_warehouse_restock_supersup_sports_drink"
+  },
+  "robot_warehouse_restock_staycool_charcoal_water": {
+    "location": [-5.9, 16.0, 0.0],
+    "rotation": [0, 0, 180],
+    "description": "robot_warehouse_restock_staycool_charcoal_water"
+  },
+  "robot_warehouse_restock_pringles_bbq": {
+    "location": [-4.0, 9.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_pringles_bbq"
+  },
+  "robot_warehouse_restock_pringles_cheese": {
+    "location": [-4.0, 9.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_pringles_cheese"
+  },
+  "robot_warehouse_restock_pringles_pizza": {
+    "location": [-4.0, 9.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_pringles_pizza"
+  },
+  "robot_warehouse_restock_doritos_nacho_cheese": {
+    "location": [-2.7, 11.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_doritos_nacho_cheese"
+  },
+  "robot_warehouse_restock_doritos_blue_cool_ranch": {
+    "location": [-2.7, 11.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_doritos_blue_cool_ranch"
+  },
+  "robot_warehouse_restock_doritos_bbq": {
+    "location": [-2.7, 11.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_doritos_bbq"
+  },
+  "robot_warehouse_restock_doritos_blazin_buffalo_ranch": {
+    "location": [-4.0, 11.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_doritos_blazin_buffalo_ranch"
+  },
+  "robot_warehouse_restock_doritos_flaming_hot": {
+    "location": [-2.7, 11.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_doritos_flaming_hot"
+  },
+  "robot_warehouse_restock_cheetos_double_cheese": {
+    "location": [-2.7, 9.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_cheetos_double_cheese"
+  },
+  "robot_warehouse_restock_calbee_chips": {
+    "location": [-4.0, 11.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_calbee_chips"
+  },
+  "robot_warehouse_restock_calbee_hot_spicy_potato_chips": {
+    "location": [-4.0, 11.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_calbee_hot_spicy_potato_chips"
+  },
+  "robot_warehouse_restock_calbee_potato_chips_pizza": {
+    "location": [-4.0, 11.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_calbee_potato_chips_pizza"
+  },
+  "robot_warehouse_restock_lays_classic": {
+    "location": [-2.7, 11.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_lays_classic"
+  },
+  "robot_warehouse_restock_lays_dill_pickle": {
+    "location": [-2.7, 9.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_lays_dill_pickle"
+  },
+  "robot_warehouse_restock_lays_cheddar": {
+    "location": [-2.7, 9.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_lays_cheddar"
+  },
+  "robot_warehouse_restock_lays_chile_limon": {
+    "location": [-2.7, 9.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_lays_chile_limon"
+  },
+  "robot_warehouse_restock_lays_sweet_bbq": {
+    "location": [-2.7, 9.4, 0.0],
+    "rotation": [0, 0, 90],
+    "description": "robot_warehouse_restock_lays_sweet_bbq"
+  },
+  "robot_service_resting": {
+    "location": [-7.29273, -0.84918, 0.0],
+    "rotation": [0, 0, -90],
+    "description": "robot_service_resting"
   }
 }

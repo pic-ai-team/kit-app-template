@@ -10,14 +10,19 @@
     [-0.8, -0.2, -2.0, 10.0],
     [-6.2, -5.1, -1.8, 14.0]
   ],
-  "_warehouse_comment": "Warehouse crate slots. All positions are [x, y, z] in world meters, Z-up (same convention as the stage). 'dock' = loading-dock pallet stack, 'normal' = ambient section rack, 'cooling' = refrigerated section. The backend numeric caps (WarehouseConfig) bind first; slots are the physical safety net. Refine by measuring in Kit if the scene geometry differs.",
+  "_warehouse_comment": "Warehouse crate slots. All positions are [x, y, z] in world meters, Z-up (same convention as the stage). 'dock' = loading-dock pallet stack, 'normal' = ambient section rack, 'cooling' = refrigerated section. The backend numeric caps (WarehouseConfig) bind first; slots are the physical safety net. Refine by measuring in Kit if the scene geometry differs. A slot may carry a 4th element, the robot stop that reaches it (route robot_warehouse_<stop>); without it the stop is the location name.",
   "crate_capacity": 10,
+  "_customer_comment": "Customers block robots (the store manager must weigh sending one out). customer_radius_m = body radius used by the robots' nav grid; robot_max_wait_s = how long a robot waits for customers to clear its path before reporting the task blocked.",
+  "customer_radius_m": 0.3,
+  "robot_max_wait_s": 60.0,
   "warehouse_crate_rotations": {
     "dock": 90
   },
   "warehouse_robot_prim_path": "/World/Robots/ridgeback_franka",
+  "_cargo_mount_comment": "Where a carried crate sits: the crate prim is reparented under `prim` with this local translate (m) and yaw (deg about z).",
+  "warehouse_robot_cargo_mount": {"prim": "/World/Robots/ridgeback_franka/base_link", "translate": [-0.1284, 0.0, 0.31104], "yaw": 90},
   "warehouse_crate_usd_file": "crate.usdz",
-  "warehouse_customer_usd_files": ["customer_male1.usdz"],
+  "warehouse_customer_usd_files": ["customer_male1.usdz", "customer_male2.usdz", "customer_male3.usdz", "customer_male4.usdz", "customer_female1.usdz", "customer_female2.usdz"],
   "warehouse_crate_slots": {
     "dock": [
       [21.50, 14.32, 0.14], [21.50, 13.75, 0.14], [21.06, 14.32, 0.14], [21.06, 13.75, 0.14],
@@ -28,18 +33,18 @@
       [21.50, 12.52, 0.98], [21.50, 11.95, 0.98], [21.06, 12.52, 0.98], [21.06, 11.95, 0.98]
     ],
     "normal": [
-      [13.5, 14.4, 0.10], [13.5, 13.96, 0.10], [13.5, 13.52, 0.10], [13.5, 13.08, 0.10], [13.5, 12.64, 0.10],
-      [13.5, 14.4, 0.52], [13.5, 13.96, 0.52], [13.5, 13.52, 0.52], [13.5, 13.08, 0.52], [13.5, 12.64, 0.52],
-      [13.5, 14.4, 1.20], [13.5, 13.96, 1.20], [13.5, 13.52, 1.20], [13.5, 13.08, 1.20], [13.5, 12.64, 1.20],
-      [13.5, 14.4, 1.62], [13.5, 13.96, 1.62], [13.5, 13.52, 1.62], [13.5, 13.08, 1.62], [13.5, 12.64, 1.62],
-      [11.3, 14.4, 0.10], [11.3, 13.96, 0.10], [11.3, 13.52, 0.10], [11.3, 13.08, 0.10], [11.3, 12.64, 0.10],
-      [11.3, 14.4, 0.52], [11.3, 13.96, 0.52], [11.3, 13.52, 0.52], [11.3, 13.08, 0.52], [11.3, 12.64, 0.52],
-      [11.3, 14.4, 1.20], [11.3, 13.96, 1.20], [11.3, 13.52, 1.20], [11.3, 13.08, 1.20], [11.3, 12.64, 1.20],
-      [11.3, 14.4, 1.62], [11.3, 13.96, 1.62], [11.3, 13.52, 1.62], [11.3, 13.08, 1.62], [11.3, 12.64, 1.62],
-      [9.10, 14.4, 0.10], [9.10, 13.96, 0.10], [9.10, 13.52, 0.10], [9.10, 13.08, 0.10], [9.10, 12.64, 0.10],
-      [9.10, 14.4, 0.52], [9.10, 13.96, 0.52], [9.10, 13.52, 0.52], [9.10, 13.08, 0.52], [9.10, 12.64, 0.52],
-      [9.10, 14.4, 1.20], [9.10, 13.96, 1.20], [9.10, 13.52, 1.20], [9.10, 13.08, 1.20], [9.10, 12.64, 1.20],
-      [9.10, 14.4, 1.62], [9.10, 13.96, 1.62], [9.10, 13.52, 1.62], [9.10, 13.08, 1.62], [9.10, 12.64, 1.62]
+      [13.5, 14.4, 0.10, "normal1"], [13.5, 13.96, 0.10, "normal1"], [13.5, 13.52, 0.10, "normal1"], [13.5, 13.08, 0.10, "normal1"], [13.5, 12.64, 0.10, "normal1"],
+      [13.5, 14.4, 0.52, "normal1"], [13.5, 13.96, 0.52, "normal1"], [13.5, 13.52, 0.52, "normal1"], [13.5, 13.08, 0.52, "normal1"], [13.5, 12.64, 0.52, "normal1"],
+      [13.5, 14.4, 1.20, "normal1"], [13.5, 13.96, 1.20, "normal1"], [13.5, 13.52, 1.20, "normal1"], [13.5, 13.08, 1.20, "normal1"], [13.5, 12.64, 1.20, "normal1"],
+      [13.5, 14.4, 1.62, "normal1"], [13.5, 13.96, 1.62, "normal1"], [13.5, 13.52, 1.62, "normal1"], [13.5, 13.08, 1.62, "normal1"], [13.5, 12.64, 1.62, "normal1"],
+      [11.3, 14.4, 0.10, "normal1"], [11.3, 13.96, 0.10, "normal1"], [11.3, 13.52, 0.10, "normal1"], [11.3, 13.08, 0.10, "normal1"], [11.3, 12.64, 0.10, "normal1"],
+      [11.3, 14.4, 0.52, "normal1"], [11.3, 13.96, 0.52, "normal1"], [11.3, 13.52, 0.52, "normal1"], [11.3, 13.08, 0.52, "normal1"], [11.3, 12.64, 0.52, "normal1"],
+      [11.3, 14.4, 1.20, "normal1"], [11.3, 13.96, 1.20, "normal1"], [11.3, 13.52, 1.20, "normal1"], [11.3, 13.08, 1.20, "normal1"], [11.3, 12.64, 1.20, "normal1"],
+      [11.3, 14.4, 1.62, "normal1"], [11.3, 13.96, 1.62, "normal1"], [11.3, 13.52, 1.62, "normal1"], [11.3, 13.08, 1.62, "normal1"], [11.3, 12.64, 1.62, "normal1"],
+      [9.10, 14.4, 0.10, "normal2"], [9.10, 13.96, 0.10, "normal2"], [9.10, 13.52, 0.10, "normal2"], [9.10, 13.08, 0.10, "normal2"], [9.10, 12.64, 0.10, "normal2"],
+      [9.10, 14.4, 0.52, "normal2"], [9.10, 13.96, 0.52, "normal2"], [9.10, 13.52, 0.52, "normal2"], [9.10, 13.08, 0.52, "normal2"], [9.10, 12.64, 0.52, "normal2"],
+      [9.10, 14.4, 1.20, "normal2"], [9.10, 13.96, 1.20, "normal2"], [9.10, 13.52, 1.20, "normal2"], [9.10, 13.08, 1.20, "normal2"], [9.10, 12.64, 1.20, "normal2"],
+      [9.10, 14.4, 1.62, "normal2"], [9.10, 13.96, 1.62, "normal2"], [9.10, 13.52, 1.62, "normal2"], [9.10, 13.08, 1.62, "normal2"], [9.10, 12.64, 1.62, "normal2"]
     ],
     "cooling": []
   },

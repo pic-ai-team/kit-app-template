@@ -67,6 +67,19 @@ def get_enabled_robot_ids() -> List[str]:
     return enabled if enabled else list(ROBOT_CONFIG_DATA.keys())
 
 
+def resolve_robot_key(robot_id: Optional[str]) -> Optional[str]:
+    """
+    Map a robot id to its robot_config.json key (the prim name).
+
+    Accepts the key itself or the entry's ``robot_id`` field (e.g.
+    ``warehouse_robot`` -> ``ridgeback_franka``).  Returns None if unknown.
+    """
+    for key, cfg in ROBOT_CONFIG_DATA.items():
+        if robot_id and robot_id in (key, cfg.get("robot_id")):
+            return key
+    return None
+
+
 def get_primary_robot_id() -> Optional[str]:
     """
     Return the 'primary' robot id — the first enabled entry in robot_config.json.
@@ -101,11 +114,13 @@ class RobotController:
         # Resolve robot id (None -> primary; unknown -> first configured).
         if robot_id is None:
             robot_id = get_primary_robot_id()
-        if not robot_id or robot_id not in ROBOT_CONFIG_DATA:
+        key = resolve_robot_key(robot_id)
+        if key is None:
             fallback = list(ROBOT_CONFIG_DATA.keys())[0] if ROBOT_CONFIG_DATA else None
             if robot_id:
                 carb.log_warn(f"[RobotController] '{robot_id}' not found. Falling back to '{fallback}'.")
-            robot_id = fallback
+            key = fallback
+        robot_id = key
         if robot_id is None:
             carb.log_error("[RobotController] No robots configured in robot_config.json")
 
@@ -132,6 +147,8 @@ class RobotController:
         # Sequential route navigation state
         self._route_queue: List[Dict[str, Any]] = []
         self._navigating_route: bool = False
+        # True once the last navigate_route() gave up on an unreachable waypoint (reset by the next navigate_route)
+        self.route_aborted: bool = False
 
         self._initialized = False
 
@@ -264,7 +281,25 @@ class RobotController:
         """Set callback for status updates (pushed to frontend)."""
         self._on_status = cb
 
+    def reset_wait(self) -> None:
+        """New robot task: start a fresh customer-wait budget."""
+        if self._drive:
+            self._drive.reset_wait()
+
+    @property
+    def waited_s(self) -> float:
+        return self._drive.waited_s if self._drive else 0.0
+
+    @property
+    def blocked_reason(self) -> str:
+        """Why the last drive gave up: "" | "customer_blocked" | "unreachable"."""
+        return self._drive.blocked_reason if self._drive else ""
+
     def _on_robot_arrived(self) -> None:
+        if self._drive and self._drive.blocked_reason:  # the drive gave up: a route must not carry on to the next leg
+            self._route_queue = []
+            self._navigating_route = False
+            self.route_aborted = True
         # Continue route navigation if waypoints remain
         if self._navigating_route and self._route_queue:
             self._navigate_next_route_wp()
@@ -391,6 +426,7 @@ class RobotController:
         # Subsequent waypoints are triggered sequentially in _on_robot_arrived.
         self._route_queue = list(waypoints)
         self._navigating_route = True
+        self.route_aborted = False
         self._navigate_next_route_wp()
 
         return {"ok": True, "route": key, "waypoint_count": len(waypoints)}
@@ -417,6 +453,7 @@ class RobotController:
             )
             self._route_queue = []
             self._navigating_route = False
+            self.route_aborted = True
             if self._on_status:
                 pos = self._drive.get_position() if self._drive else None
                 self._on_status({
@@ -426,6 +463,10 @@ class RobotController:
                     "yaw": pos[3] if pos else None,
                     "state": "idle",
                 })
+            return
+        if self._drive.is_idle:
+            # Already standing on this waypoint: nothing was queued, so no arrival callback will ever fire.
+            self._on_robot_arrived()
 
     # ------------------------------------------------------------------
     # Await-able navigation (for automated workflows)
@@ -653,19 +694,20 @@ def get_robot_controller_by_id(robot_id: Optional[str] = None) -> RobotControlle
     Get or create the ``RobotController`` for ONE robot.
 
     Args:
-        robot_id: The robot key from robot_config.json.  None (or an unknown
+        robot_id: A robot id (see resolve_robot_key).  None (or an unknown
                   id) resolves to the primary robot (first enabled entry).
     """
-    if robot_id is None or robot_id not in ROBOT_CONFIG_DATA:
+    key = resolve_robot_key(robot_id)
+    if key is None:
         primary = get_primary_robot_id()
         if robot_id:
             carb.log_warn(f"[RobotController] Unknown robot_id '{robot_id}' — using primary '{primary}'")
-        robot_id = primary if primary else (list(ROBOT_CONFIG_DATA.keys())[0] if ROBOT_CONFIG_DATA else None)
+        key = primary if primary else (list(ROBOT_CONFIG_DATA.keys())[0] if ROBOT_CONFIG_DATA else None)
 
-    ctrl = _controllers.get(robot_id)
+    ctrl = _controllers.get(key)
     if ctrl is None:
-        ctrl = RobotController(robot_id=robot_id)
-        _controllers[robot_id] = ctrl
+        ctrl = RobotController(robot_id=key)
+        _controllers[key] = ctrl
     return ctrl
 
 

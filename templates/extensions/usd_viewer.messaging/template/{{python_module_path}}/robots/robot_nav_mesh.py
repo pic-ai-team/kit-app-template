@@ -52,6 +52,37 @@ NAV_ZONES_PATH = Path(__file__).parent / "nav_zones.json"
 # as they often indicate broken scattered meshes that should be added to the skip list.
 _LARGE_AABB_WARNING_M2 = 10.0
 
+# Customers are dynamic obstacles. They are NOT in the base grid (it is built once per stage, so it would freeze
+# whoever happened to stand there). Instead SimSync publishes their
+# real (x, y) here on every spawn/leave and every robot's grid sees the change at once, without a stage rescan.
+_customers: List[Tuple[float, float]] = []
+_customers_version = 0
+_customer_radius_m = 0.3
+_max_wait_s = 60.0
+GOAL_SNAP_TOL_M = 1.0  # a goal snapped further than this from where it was asked is reported unreachable
+
+
+def configure_customers(radius_m: float, max_wait_s: float) -> None:
+    """Customer body radius and how long a robot waits for a blocked path to clear (usd_config.json)."""
+    global _customer_radius_m, _max_wait_s
+    _customer_radius_m, _max_wait_s = float(radius_m), float(max_wait_s)
+
+
+def set_customers(positions) -> None:
+    """Publish the customers' world (x, y). Only a real change bumps the version the robots re-plan on."""
+    global _customers, _customers_version
+    new = sorted((round(float(x), 2), round(float(y), 2)) for x, y in positions)
+    if new != _customers:
+        _customers, _customers_version = new, _customers_version + 1
+
+
+def customers_version() -> int:
+    return _customers_version
+
+
+def max_wait_s() -> float:
+    return _max_wait_s
+
 
 class RobotNavMesh:
     """2D occupancy grid + A* path-planner for the robot."""
@@ -85,6 +116,9 @@ class RobotNavMesh:
         self._origin_y = 0.0  # world Y of grid row 0
 
         self._built = False
+        # Extra blocked cells (customers) consulted by is_free() while plan() searches; empty otherwise.
+        self._extra: frozenset = frozenset()
+        self._cust_cache: Tuple = (None, frozenset())
         # Generation of the shared base grid this grid data was built in
         # (stamped by build_obstacles_only).
         self._base_generation: int = 0
@@ -456,7 +490,7 @@ class RobotNavMesh:
         skip_prefixes = (
             "/World/Camera", "/World/Light", "/World/Robots",
             "/World/Prototypes", "/World/Floor", "/World/floor", 
-            "/World/SurroundingArea", "/World/Cars"
+            "/World/SurroundingArea", "/World/Cars", "/World/Customers"  # customers: dynamic, see set_customers
         )
         
         # Broken meshes that are split across the store which leads to gigantic bounding boxes 
@@ -548,7 +582,7 @@ class RobotNavMesh:
     def is_free(self, col: int, row: int) -> bool:
         """Return True if the cell is traversable."""
         if 0 <= row < self._height and 0 <= col < self._width:
-            return self._grid[row][col] == FREE
+            return self._grid[row][col] == FREE and (col, row) not in self._extra
         return False
 
     def cell_state_at(self, wx: float, wy: float) -> Optional[int]:
@@ -578,6 +612,79 @@ class RobotNavMesh:
     # ------------------------------------------------------------------
     # A* Path-finding
     # ------------------------------------------------------------------
+
+    def _customer_cells(self) -> frozenset:
+        """Cells a robot centre must stay out of: a disc of (customer + robot radius) around every customer."""
+        key = (_customers_version, _customer_radius_m, self._robot_radius, self._cell_size, self._origin_x, self._origin_y)
+        if self._cust_cache[0] != key:
+            n = int(math.ceil((_customer_radius_m + self._robot_radius) / self._cell_size - 1e-9))
+            cells = set()
+            for x, y in _customers:
+                c0, r0 = self.world_to_grid(x, y)
+                cells.update(
+                    (c0 + dc, r0 + dr) for dr in range(-n, n + 1) for dc in range(-n, n + 1) if dc * dc + dr * dr <= n * n
+                )
+            self._cust_cache = (key, frozenset(cells))
+        return self._cust_cache[1]
+
+    def customer_in_the_way(self, x1: float, y1: float, x2: float, y2: float) -> bool:
+        """True if a customer stands on the straight leg (x1, y1) -> (x2, y2). One already touching the start is
+        ignored (let the robot drive away instead of deadlocking). The planner's discs are rounded up to whole cells,
+        so one cell of slack keeps a leg that merely grazes a disc from counting as blocked."""
+        reach = _customer_radius_m + self._robot_radius - self._cell_size
+        dx, dy = x2 - x1, y2 - y1
+        length2 = dx * dx + dy * dy
+        for cx, cy in _customers:
+            if math.hypot(cx - x1, cy - y1) < reach:
+                continue
+            t = 0.0 if length2 == 0 else max(0.0, min(1.0, ((cx - x1) * dx + (cy - y1) * dy) / length2))
+            if math.hypot(cx - (x1 + t * dx), cy - (y1 + t * dy)) < reach:
+                return True
+        return False
+
+    def plan(self, start_world: Tuple[float, float], goal_world: Tuple[float, float]):
+        """Plan around the static map and the current customers. -> (path, status):
+          "ok"               path to the goal.
+          "customer_blocked" the goal is reachable once customers leave: path to the closest reachable point.
+          "unreachable"      no route even without customers (path is None): a map / no-go problem, waiting won't help.
+        """
+        if not self._built and not self.sync_from_stage():
+            return None, "unreachable"
+        self._extra = frozenset()
+        static = self.find_path(start_world, goal_world)
+        if static is None or math.dist(static[-1], goal_world) > GOAL_SNAP_TOL_M:
+            return None, "unreachable"
+        cells = self._customer_cells()
+        if not cells:
+            return static, "ok"
+        goal_cell = self._nearest_free(*self.world_to_grid(*goal_world))
+        try:
+            self._extra = cells
+            path = None if goal_cell in cells else self.find_path(start_world, goal_world)  # customer on the goal spot
+            if path is not None:
+                return path, "ok"
+            return self._toward(start_world, goal_cell), "customer_blocked"
+        finally:
+            self._extra = frozenset()
+
+    def _toward(self, start_world: Tuple[float, float], goal_cell: Tuple[int, int]) -> List[Tuple[float, float]]:
+        """Path to the reachable cell (customers blocked) that is closest to goal_cell; [start] if already there."""
+        sc, sr = self._nearest_free(*self.world_to_grid(*start_world))
+        if sc is None:
+            return [start_world]
+        gc, gr = goal_cell
+        best, best_d = (sc, sr), (sc - gc) ** 2 + (sr - gr) ** 2
+        seen, queue = {(sc, sr)}, deque([(sc, sr)])
+        while queue:
+            c, r = queue.popleft()
+            d = (c - gc) ** 2 + (r - gr) ** 2
+            if d < best_d:
+                best, best_d = (c, r), d
+            for nc, nr in ((c + 1, r), (c - 1, r), (c, r + 1), (c, r - 1)):
+                if (nc, nr) not in seen and self.is_free(nc, nr):
+                    seen.add((nc, nr))
+                    queue.append((nc, nr))
+        return self.find_path(start_world, self.grid_to_world(*best)) or [start_world]
 
     def find_path(
         self,

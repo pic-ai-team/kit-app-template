@@ -665,6 +665,7 @@ class APIServer:
             for _ in range(5):
                 await omni.kit.app.get_app().next_update_async()
 
+            mgr._usd_spawner._store_populated = True
             mgr._usd_spawner._scan_stage_to_inventory()
             return web.json_response({"success": "True"})
         except Exception as e:

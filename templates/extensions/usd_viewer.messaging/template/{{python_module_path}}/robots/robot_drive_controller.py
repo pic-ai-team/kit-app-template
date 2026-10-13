@@ -22,7 +22,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import carb
 import omni.kit.app
 
-from .robot_nav_mesh import NO_GO, RobotNavMesh, current_base_generation, get_robot_nav_mesh
+from .robot_nav_mesh import (NO_GO, RobotNavMesh, current_base_generation, customers_version, get_robot_nav_mesh,
+                             max_wait_s)
 
 
 # ---------------------------------------------------------------------------
@@ -44,6 +45,7 @@ class DriveState(Enum):
     IDLE = auto()
     TURNING = auto()
     MOVING = auto()
+    WAITING = auto()  # standing at the closest reachable point until customers clear the path
 
 
 class RobotDriveController:
@@ -84,6 +86,14 @@ class RobotDriveController:
 
         # Nav mesh reference (lazy init unless one was injected)
         self._nav_mesh: Optional[RobotNavMesh] = nav_mesh
+
+        # Customer-aware navigation. `_goal` is where we are really going; `_partial` means the queued commands only
+        # lead to the closest reachable point because customers block the rest, so on reaching it we wait and re-plan.
+        self._goal: Optional[Tuple[float, float, Optional[float]]] = None
+        self._partial = False
+        self._plan_version = 0
+        self.blocked_reason = ""  # "" | "customer_blocked" | "unreachable": why the last navigate_to gave up
+        self.waited_s = 0.0  # time spent waiting for customers; one budget (max_wait_s) per task, see reset_wait
 
         # Initial position for reset (stored on first _get_xform_ops call)
         self._initial_position: Optional[Tuple[float, float, float, float, float, float]] = None
@@ -126,6 +136,7 @@ class RobotDriveController:
         self._state = DriveState.IDLE
         self._target_yaw = None
         self._target_pos = None
+        self._partial = False
         carb.log_info("[RobotDrive] Stopped")
         if self._on_status:
             pos = self.get_position()
@@ -170,6 +181,9 @@ class RobotDriveController:
         self._state = DriveState.IDLE
         self._target_yaw = None
         self._target_pos = None
+        self.blocked_reason = ""
+        self._partial = False
+        self._goal = (x, y, target_yaw)
 
         pos = self.get_position()
         if pos is None:
@@ -204,18 +218,16 @@ class RobotDriveController:
                 self._queue_direct_drive(cur_x, cur_y, cur_yaw, x, y, target_yaw)
                 return True
 
-        path = self._nav_mesh.find_path((cur_x, cur_y), (x, y))
-        if path is None:
-            # Refuse to blind-drive into a no-go zone (e.g. warehouse storage).
-            if self._nav_mesh.cell_state_at(x, y) == NO_GO:
-                carb.log_error(
-                    f"[RobotDrive] Goal ({x:.1f},{y:.1f}) is inside a no-go zone "
-                    f"— refusing direct drive"
-                )
-                return False
-            carb.log_warn("[RobotDrive] No path found — attempting direct drive")
-            self._queue_direct_drive(cur_x, cur_y, cur_yaw, x, y, target_yaw)
-            return True
+        self._plan_version = customers_version()
+        path, status = self._nav_mesh.plan((cur_x, cur_y), (x, y))
+        if path is None:  # unreachable even with no customers: a map / no-go problem. Never blind-drive through it.
+            carb.log_error(
+                f"[RobotDrive] Goal ({x:.1f},{y:.1f}) unreachable"
+                f"{' (inside a no-go zone)' if self._nav_mesh.cell_state_at(x, y) == NO_GO else ''} — not driving"
+            )
+            self.blocked_reason = "unreachable"
+            return False
+        self._partial = status == "customer_blocked"
 
         # Convert path waypoints into turn+move commands.
         # The robot model faces +X at rz=0, which matches atan2 convention
@@ -244,8 +256,8 @@ class RobotDriveController:
             heading = desired_yaw
             prev_x, prev_y = wx, wy
 
-        # Final yaw adjustment
-        if target_yaw is not None:
+        # Final yaw adjustment (only once the real goal is reachable)
+        if target_yaw is not None and not self._partial:
             final_turn = self._shortest_angle(heading, target_yaw)
             if abs(final_turn) > 1.0:
                 d = 1 if final_turn > 0 else -1
@@ -253,9 +265,50 @@ class RobotDriveController:
 
         carb.log_info(
             f"[RobotDrive] Queued {len(self._command_queue)} commands for path "
-            f"({cur_x:.0f},{cur_y:.0f}) → ({x:.0f},{y:.0f})"
+            f"({cur_x:.0f},{cur_y:.0f}) → ({x:.0f},{y:.0f})" + (" [customers in the way: closest point]" if self._partial else "")
         )
+        if self._partial and not self._command_queue:
+            self._state = DriveState.WAITING
         return True
+
+    def reset_wait(self) -> None:
+        """Start a new wait budget (a new robot task)."""
+        self.waited_s = 0.0
+        self.blocked_reason = ""
+
+    def _hold_if_customer_ahead(self, x1: float, y1: float, x2: float, y2: float) -> bool:
+        """A customer stepped onto the leg (x1,y1)->(x2,y2): drop the rest of the path and wait there."""
+        if not self._nav_mesh or not self._nav_mesh.customer_in_the_way(x1, y1, x2, y2):
+            return False
+        carb.log_info(f"[RobotDrive] Customer ahead of ({x1:.1f},{y1:.1f}) → ({x2:.1f},{y2:.1f}): stopping to re-plan")
+        self._command_queue.clear()
+        self._target_pos = self._target_yaw = None
+        self._partial = True
+        self._state = DriveState.WAITING
+        return True
+
+    def _tick_wait(self, dt: float) -> None:
+        """Stand still; re-plan when the customers changed, give up once the task's wait budget is spent."""
+        self.waited_s += dt
+        if self._goal is not None and customers_version() != self._plan_version:
+            self.navigate_to(*self._goal)  # resumes (or heads for a new closest point) if the way cleared
+            if self.blocked_reason:  # no route even without customers: end the task, waiting cannot help
+                if self._on_arrive:
+                    self._on_arrive()
+                return
+            if self._state == DriveState.IDLE and not self._command_queue:  # nothing left to drive: already there
+                if self._on_arrive:
+                    self._on_arrive()
+                return
+            if self._state != DriveState.WAITING:
+                return
+        if self.waited_s >= max_wait_s():
+            carb.log_warn(f"[RobotDrive] Gave up waiting for customers after {self.waited_s:.0f}s")
+            self.blocked_reason = "customer_blocked"
+            self._partial = False
+            self._state = DriveState.IDLE
+            if self._on_arrive:
+                self._on_arrive()
 
     def _queue_direct_drive(
         self, cx: float, cy: float, cyaw: float,
@@ -410,9 +463,15 @@ class RobotDriveController:
         elif self._state == DriveState.MOVING:
             self._tick_move(dt)
 
+        elif self._state == DriveState.WAITING:
+            self._tick_wait(dt)
+
     def _begin_next_command(self) -> None:
         """Pop the next command from the queue and start executing it."""
         if not self._command_queue:
+            if self._partial:  # reached the closest point the customers allow: wait for them to clear
+                self._state = DriveState.WAITING
+                return
             self._state = DriveState.IDLE
             carb.log_info("[RobotDrive] All commands complete")
             if self._on_arrive:
@@ -452,6 +511,8 @@ class RobotDriveController:
             rad = math.radians(yaw)
             dx = math.cos(rad) * distance * direction
             dy = math.sin(rad) * distance * direction
+            if self._hold_if_customer_ahead(x, y, x + dx, y + dy):
+                return
             self._target_pos = (x + dx, y + dy)
             self._move_dir = direction
             self._state = DriveState.MOVING
@@ -499,6 +560,10 @@ class RobotDriveController:
         current_pos = translate_op.Get()
         cx, cy, cz = float(current_pos[0]), float(current_pos[1]), float(current_pos[2])
         tx, ty = self._target_pos
+        if customers_version() != self._plan_version:  # customers changed since planning: re-check the leg ahead
+            if self._hold_if_customer_ahead(cx, cy, tx, ty):
+                return  # plan stays stale on purpose: the waiting robot re-plans on its first tick
+            self._plan_version = customers_version()
 
         dx = tx - cx
         dy = ty - cy

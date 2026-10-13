@@ -36,6 +36,7 @@ from .robot_controller import (
     get_enabled_robot_ids,
     get_primary_robot_id,
     get_robot_controller_by_id,
+    resolve_robot_key,
 )
 from .robot_nav_mesh import get_robot_nav_mesh_for
 
@@ -91,6 +92,7 @@ class FleetController:
     # Per-robot access
     # ------------------------------------------------------------------
 
+
     def get_robot(self, robot_id: Optional[str] = None) -> Optional[RobotController]:
         """
         Get or lazily create + initialize the controller for *robot_id*.
@@ -103,11 +105,14 @@ class FleetController:
         if not robot_id:
             return None
 
+        key = resolve_robot_key(robot_id)
+        if key is None:
+            carb.log_warn(f"[RobotFleet] Unknown robot_id '{robot_id}' — returning None")
+            return None
+        robot_id = key  # the fleet is keyed by the config key; callers may pass either form
+
         ctrl = self._robots.get(robot_id)
         if ctrl is None:
-            if robot_id not in ROBOT_CONFIG_DATA:
-                carb.log_warn(f"[RobotFleet] Unknown robot_id '{robot_id}' — returning None")
-                return None
             ctrl = get_robot_controller_by_id(robot_id)
             self._robots[robot_id] = ctrl
 
@@ -138,7 +143,7 @@ class FleetController:
         Resolve a robot id to a controller.  None/unknown ids fall back to the
         primary robot (backward compatibility for messages that omit robot_id).
         """
-        if robot_id and robot_id in ROBOT_CONFIG_DATA:
+        if resolve_robot_key(robot_id):
             return self.get_robot(robot_id)
         primary = get_primary_robot_id()
         if robot_id and robot_id != primary:
