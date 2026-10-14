@@ -42,18 +42,26 @@ _MAX_INCIDENTS = 5
 # Default fire appearance / physics parameters — tune these to taste
 # ---------------------------------------------------------------------------
 _FIRE_CFG = {
-    "emitter_radius":            0.3,   # 15 cm wide
-    "emitter_temperature":       10.0,   # Higher temp = brighter HDR fire colors
-    "emitter_fuel":              4.0,    # More fuel = taller, sustained flames
-    "emitter_smoke":             2.5,    # Forcefully inject thick smoke (was 0.0)
-    "emitter_couple_temp":       5.0,
-    "emitter_couple_fuel":       3.0,
-    "emitter_couple_smoke":      10.0,   # Aggressively push smoke into the voxel grid
-    "emitter_velocity_up":       0.8,    # 0.8 m/s updraft (helps smoke rise naturally)
-    "emitter_couple_velocity":   0.08,
-    "emitter_allocation_scale":  1.5,
-    # Simulate
-    "cell_size":                 0.01,   # 2 cm voxels = high detail, stops the flickering
+    # Emitter (0.10 m radius = 20 cm wide fire base)
+    "emitter_radius":            0.30,
+    "emitter_temperature":       2.0,    # Initial ignition heat; combustion generates the rest
+    "emitter_fuel":              3.0,    # Primary driver of flame height in Flow combustion
+    "emitter_smoke":             50,    # Additional base smoke
+    "emitter_couple_temp":       10.0,
+    "emitter_couple_fuel":       2.0,   # Fast fuel injection so flame core stays solid
+    "emitter_couple_smoke":      20.0,
+    "emitter_velocity_up":       0.5,    # Gentle updraft (m/s); buoyancy handles the rest
+    "emitter_couple_velocity":   2.0,
+    "emitter_allocation_scale":  1.0,
+    # Simulation & Combustion (1.0 m/unit scale)
+    "cell_size":                 0.02,   # Keep roughly at emitter_radius * 0.2
+    "buoyancy_per_temp":         0.04,   # Scaled down for 1.0 m/unit to stop high-freq flickering
+    "burn_per_temp":             4.0,    # Converts fuel into temperature (flame) + smoke
+    "gravity_magnitude":         60.0,   # Downward gravity magnitude for Flow advection
+    "smoke_fade":                2.0,    # How quickly smoke dissipates (units/sec)
+    "vorticity_constant_mask":   5.0,    # Flame curl / turbulence detail
+    # Rendering (1.0 m/unit scale)
+    "raymarch_attenuation":      0.8,    # Optical density (0.5 - 2.0 makes meter-scale fire visible)
 }
 
 
@@ -171,7 +179,11 @@ class FireIncidentManager:
         _attr(emit_prim, "enabled", False, Sdf.ValueTypeNames.Bool)
 
         if radius is not None:
-            _attr(emit_prim, "radius", float(radius), Sdf.ValueTypeNames.Float)
+            r_val = float(radius)
+            _attr(emit_prim, "radius", r_val, Sdf.ValueTypeNames.Float)
+            sim_prim = stage.GetPrimAtPath(sim_path)
+            if sim_prim.IsValid():
+                _attr(sim_prim, "densityCellSize", max(0.005, r_val * 0.2), Sdf.ValueTypeNames.Float)
         if temperature is not None:
             _attr(emit_prim, "temperature", float(temperature), Sdf.ValueTypeNames.Float)
         if fuel is not None:
@@ -180,7 +192,7 @@ class FireIncidentManager:
             _attr(emit_prim, "smoke", float(smoke), Sdf.ValueTypeNames.Float)
         if velocity_up is not None:
             _attr(emit_prim, "velocity",
-                  Gf.Vec3f(0.0, float(velocity_up), 0.0),
+                  Gf.Vec3f(0.0, 0.0, float(velocity_up)),
                   Sdf.ValueTypeNames.Float3)
 
         # Re-enable with new params
@@ -241,7 +253,6 @@ class FireIncidentManager:
         overrides: Optional[Dict[str, Any]] = None,
     ) -> None:
         cfg = dict(_FIRE_CFG)
-        # Apply user overrides from the UI sliders
         if overrides:
             _PARAM_MAP = {
                 "radius": "emitter_radius",
@@ -253,65 +264,80 @@ class FireIncidentManager:
             for ui_key, cfg_key in _PARAM_MAP.items():
                 if ui_key in overrides:
                     cfg[cfg_key] = float(overrides[ui_key])
+            # Automatically scale cell_size with radius so large fires don't exhaust voxel blocks
+            if "radius" in overrides:
+                cfg["cell_size"] = max(0.005, cfg["emitter_radius"] * 0.2)
+
+        up_vel = (Gf.Vec3f(0.0, 0.0, cfg["emitter_velocity_up"]))
+        gravity_vec = (Gf.Vec3f(0.0, 0.0, -cfg["gravity_magnitude"]))
 
         # Root Xform
         root_prim = UsdGeom.Xform.Define(stage, root_path)
         UsdGeom.XformCommonAPI(root_prim.GetPrim()).SetTranslate(position)
 
-        # ── FlowSimulate ─────────────────────────────────────────────────────
-        # Only set layer + cellSize + forceSimulate. Leave stepsPerSecond,
-        # maxStepsPerSimulate, and all advection/combustion settings at their
-        # SCHEMA DEFAULTS. The Flow plugin ignores custom attributes we might
-        # create with wrong types — the schema defaults already enable combustion
-        # and produce correct fire behavior.
-        sim = stage.DefinePrim(f"{root_path}/flowSimulate", "FlowSimulate")
+        # ── 1. FlowSimulate + Advection/Combustion + Vorticity ───────────────
+        sim_path = f"{root_path}/flowSimulate"
+        sim = stage.DefinePrim(sim_path, "FlowSimulate")
         _attr(sim, "layer",           layer_id,         Sdf.ValueTypeNames.Int)
         _attr(sim, "densityCellSize", cfg["cell_size"], Sdf.ValueTypeNames.Float)
         _attr(sim, "forceSimulate",   True,             Sdf.ValueTypeNames.Bool)
 
-        # ── FlowOffscreen ────────────────────────────────────────────────────
-        # Trust the default colormap. Explicit colormap child prims with wrong
-        # attribute types/names can override defaults with garbage.
-        off = stage.DefinePrim(f"{root_path}/flowOffscreen", "FlowOffscreen")
+        # Advection & combustion parameters (critical for 1.0 m/unit scale)
+        adv = stage.DefinePrim(f"{sim_path}/advection", "FlowAdvectionCombustionParams")
+        _attr(adv, "buoyancyPerTemp", cfg["buoyancy_per_temp"], Sdf.ValueTypeNames.Float)
+        _attr(adv, "burnPerTemp",     cfg["burn_per_temp"],     Sdf.ValueTypeNames.Float)
+        _attr(adv, "gravity",         gravity_vec,              Sdf.ValueTypeNames.Float3)
+
+        # Smoke channel fade rate so smoke doesn't fill the entire bounding box
+        adv_smoke = stage.DefinePrim(f"{sim_path}/advection/smoke", "FlowAdvectionCombustionParams")
+        _attr(adv_smoke, "fade", cfg["smoke_fade"], Sdf.ValueTypeNames.Float)
+
+        # Vorticity (controls flame curl and prevents flat laminar flicker)
+        vort = stage.DefinePrim(f"{sim_path}/vorticity", "FlowVorticityParams")
+        _attr(vort, "constantMask", cfg["vorticity_constant_mask"], Sdf.ValueTypeNames.Float)
+
+        # ── 2. FlowOffscreen + HDR Fire Colormap ─────────────────────────────
+        off_path = f"{root_path}/flowOffscreen"
+        off = stage.DefinePrim(off_path, "FlowOffscreen")
         _attr(off, "layer", layer_id, Sdf.ValueTypeNames.Int)
 
-        # ── FlowRender ───────────────────────────────────────────────────────
-        ren = stage.DefinePrim(f"{root_path}/flowRender", "FlowRender")
+        # Explicit HDR fire colormap (maps low temp -> dark smoke, high temp -> HDR orange/yellow)
+        cmap = stage.DefinePrim(f"{off_path}/colormap", "FlowRayMarchColormapParams")
+        rgba_points = [
+            Gf.Vec4f(0.0154, 0.0177, 0.0154, 0.004902),  # Clear air
+            Gf.Vec4f(0.0350, 0.0350, 0.0350, 0.500000),  # Dark grey/black smoke
+            Gf.Vec4f(0.0350, 0.0350, 0.0350, 0.500000),  # Dense smoke transition
+            Gf.Vec4f(1.0000, 0.1594, 0.0134, 0.800000),  # Deep red/orange flame edge
+            Gf.Vec4f(13.530, 2.9900, 0.1259, 0.800000),  # Bright HDR orange flame body
+            Gf.Vec4f(78.000, 39.000, 6.1000, 0.700000),  # Intense HDR yellow/white core
+        ]
+        _attr(cmap, "rgbaPoints", rgba_points, Sdf.ValueTypeNames.Float4Array)
+
+        # ── 3. FlowRender + RayMarch Attenuation ─────────────────────────────
+        ren_path = f"{root_path}/flowRender"
+        ren = stage.DefinePrim(ren_path, "FlowRender")
         _attr(ren, "layer", layer_id, Sdf.ValueTypeNames.Int)
 
-        # ── FlowEmitterSphere ────────────────────────────────────────────────
-        # The emitter is what we KNOW works — all these attributes are on the
-        # emitter schema and our helper handles type coercion.
+        # Scale raymarch opacity for meter-sized volumes
+        raymarch = stage.DefinePrim(f"{ren_path}/rayMarch", "FlowRayMarchParams")
+        _attr(raymarch, "attenuation", cfg["raymarch_attenuation"], Sdf.ValueTypeNames.Float)
+
+        # ── 4. FlowEmitterSphere ─────────────────────────────────────────────
         emit = stage.DefinePrim(f"{root_path}/flowEmitterSphere", "FlowEmitterSphere")
-        _attr(emit, "layer",              layer_id,                          Sdf.ValueTypeNames.Int)
-        _attr(emit, "radius",             cfg["emitter_radius"],             Sdf.ValueTypeNames.Float)
-        _attr(emit, "radiusIsWorldSpace", True,                              Sdf.ValueTypeNames.Bool)
-        _attr(emit, "temperature",        cfg["emitter_temperature"],        Sdf.ValueTypeNames.Float)
-        _attr(emit, "fuel",               cfg["emitter_fuel"],               Sdf.ValueTypeNames.Float)
-        _attr(emit, "smoke",              cfg["emitter_smoke"],              Sdf.ValueTypeNames.Float)
-        _attr(emit, "coupleRateTemperature", cfg["emitter_couple_temp"],     Sdf.ValueTypeNames.Float)
-        _attr(emit, "coupleRateFuel",        cfg["emitter_couple_fuel"],     Sdf.ValueTypeNames.Float)
-        _attr(emit, "coupleRateSmoke",       cfg["emitter_couple_smoke"],    Sdf.ValueTypeNames.Float)
-        _attr(emit, "coupleRateVelocity",    cfg["emitter_couple_velocity"], Sdf.ValueTypeNames.Float)
-        _attr(emit, "velocity",
-              Gf.Vec3f(0.0, cfg["emitter_velocity_up"], 0.0),
-              Sdf.ValueTypeNames.Float3)
-        _attr(emit, "allocationScale", cfg["emitter_allocation_scale"], Sdf.ValueTypeNames.Float)
+        _attr(emit, "enabled",               True,                            Sdf.ValueTypeNames.Bool)
+        _attr(emit, "layer",                 layer_id,                        Sdf.ValueTypeNames.Int)
+        _attr(emit, "radius",                cfg["emitter_radius"],           Sdf.ValueTypeNames.Float)
+        _attr(emit, "radiusIsWorldSpace",    True,                            Sdf.ValueTypeNames.Bool)
+        _attr(emit, "temperature",           cfg["emitter_temperature"],      Sdf.ValueTypeNames.Float)
+        _attr(emit, "fuel",                  cfg["emitter_fuel"],             Sdf.ValueTypeNames.Float)
+        _attr(emit, "smoke",                 cfg["emitter_smoke"],            Sdf.ValueTypeNames.Float)
+        _attr(emit, "coupleRateTemperature", cfg["emitter_couple_temp"],      Sdf.ValueTypeNames.Float)
+        _attr(emit, "coupleRateFuel",        cfg["emitter_couple_fuel"],      Sdf.ValueTypeNames.Float)
+        _attr(emit, "coupleRateSmoke",       cfg["emitter_couple_smoke"],     Sdf.ValueTypeNames.Float)
+        _attr(emit, "coupleRateVelocity",    cfg["emitter_couple_velocity"],  Sdf.ValueTypeNames.Float)
+        _attr(emit, "velocity",              up_vel,                          Sdf.ValueTypeNames.Float3)
+        _attr(emit, "allocationScale",       cfg["emitter_allocation_scale"], Sdf.ValueTypeNames.Float)
 
-        # Diagnostic — log schema recognition and attribute types
-        for label, prim in [("flowSimulate", sim), ("flowEmitterSphere", emit),
-                             ("flowOffscreen", off), ("flowRender", ren)]:
-
-            # Safely get the type name directly from the prim
-            type_name = prim.GetTypeName()
-            attrs = prim.GetAttributes()
-            attr_info = [(a.GetName(), str(a.GetTypeName())) for a in attrs[:8]]
-
-            carb.log_info(
-                f"[FireIncidentManager] {label}: "
-                f"type='{type_name}' "
-                f"attrs={attr_info}"
-            )
 
     @staticmethod
     def _enable_flow_prerequisites() -> None:
