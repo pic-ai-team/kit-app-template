@@ -5,9 +5,7 @@ robot_fleet.py — Multi-robot orchestration.
 layers use to talk to the robot fleet.  It owns one ``RobotController`` per
 configured robot and fronts all of them:
 
-  • ``get_robot_controller()`` (in robot_controller.py) is the primary entry
-    point and returns this ``FleetController``; the alias
-    ``get_robot_fleet()`` returns the same singleton.
+    ``get_robot_fleet()`` is the primary entrypoint
   • Every command can be routed to a specific robot via ``robot_id``
     (defaulting to the primary robot when omitted).
   • Under the hood each robot is driven by its own single
@@ -36,7 +34,7 @@ from .robot_controller import (
     get_enabled_robot_ids,
     get_primary_robot_id,
     get_robot_controller_by_id,
-    resolve_robot_key,
+    get_robot_robot_key,
 )
 from .robot_nav_mesh import get_robot_nav_mesh_for
 
@@ -76,7 +74,7 @@ class FleetController:
 
     @staticmethod
     def _prim_exists(prim_path: str) -> bool:
-        """Return True if *prim_path* resolves to a valid prim on the stage."""
+        """Return True if *prim_path* get_robots to a valid prim on the stage."""
         try:
             import omni.usd
             stage = omni.usd.get_context().get_stage()
@@ -105,16 +103,16 @@ class FleetController:
         if not robot_id:
             return None
 
-        key = resolve_robot_key(robot_id)
+        key = get_robot_robot_key(robot_id)
         if key is None:
             carb.log_warn(f"[RobotFleet] Unknown robot_id '{robot_id}' — returning None")
             return None
         robot_id = key  # the fleet is keyed by the config key; callers may pass either form
 
-        ctrl = self._robots.get(robot_id)
-        if ctrl is None:
-            ctrl = get_robot_controller_by_id(robot_id)
-            self._robots[robot_id] = ctrl
+        robot_controller = self._robots.get(robot_id)
+        if robot_controller is None:
+            robot_controller = get_robot_controller_by_id(robot_id)
+            self._robots[robot_id] = robot_controller
 
         # Validate the robot's prims before spinning it up.
         cfg = ROBOT_CONFIG_DATA[robot_id]
@@ -123,32 +121,20 @@ class FleetController:
             carb.log_error(
                 f"[RobotFleet] Robot '{robot_id}' prim '{prim_path}' not found on stage — skipping init"
             )
-            return ctrl
+            return robot_controller
         if not self._prim_exists(prim_path + "/Camera"):
             carb.log_error(
                 f"[RobotFleet] Robot '{robot_id}' camera prim '{prim_path}/Camera' not found — "
                 f"navigation works but camera streaming will fail"
             )
 
-        if not ctrl._initialized:
+        if not robot_controller._initialized:
             # Initialize without auto-starting the stream: the stream is started
             # explicitly (staggered) by init_all, or on-demand by a caller, so
             # the phase offset is always honoured.
-            ctrl.initialize(start_stream=False)
+            robot_controller.initialize(start_stream=False)
 
-        return ctrl
-
-    def resolve(self, robot_id: Optional[str] = None) -> Optional[RobotController]:
-        """
-        Resolve a robot id to a controller.  None/unknown ids fall back to the
-        primary robot (backward compatibility for messages that omit robot_id).
-        """
-        if resolve_robot_key(robot_id):
-            return self.get_robot(robot_id)
-        primary = get_primary_robot_id()
-        if robot_id and robot_id != primary:
-            carb.log_warn(f"[RobotFleet] Unknown robot_id '{robot_id}' — falling back to primary '{primary}'")
-        return self.get_robot(primary)
+        return robot_controller
 
     def all_robots(self) -> Dict[str, RobotController]:
         return dict(self._robots)
@@ -202,13 +188,13 @@ class FleetController:
         carb.log_warn(f"[RobotFleet] Initializing {len(enabled)} enabled robot(s): {enabled}")
 
         for idx, robot_id in enumerate(enabled):
-            ctrl = self.get_robot(robot_id)
-            if ctrl is None or not ctrl._initialized:
+            robot_controller = self.get_robot(robot_id)
+            if robot_controller is None or not robot_controller._initialized:
                 continue
             # Reconfigure + (re)start the stream with a staggered phase so the
             # offscreen renders are spread across time.
             try:
-                ctrl.start_camera_stream(
+                robot_controller.start_camera_stream(
                     phase_offset=idx * self._stagger_sec,
                 )
             except Exception as e:
@@ -218,9 +204,9 @@ class FleetController:
 
     def shutdown_all(self) -> None:
         """Shut down every controller that was created and clear the shared grid."""
-        for robot_id, ctrl in self._robots.items():
+        for robot_id, robot_controller in self._robots.items():
             try:
-                ctrl.shutdown()
+                robot_controller.shutdown()
             except Exception as e:
                 carb.log_warn(f"[RobotFleet] Error shutting down '{robot_id}': {e}")
         self._robots.clear()
@@ -242,23 +228,23 @@ class FleetController:
 
     def start_robot_stream(self, robot_id: Optional[str] = None) -> Dict[str, Any]:
         """Turn a single robot's camera stream on."""
-        ctrl = self.resolve(robot_id)
-        if ctrl is None:
+        robot_controller = self.get_robot(robot_id)
+        if robot_controller is None:
             return {"ok": False, "error": "No robot available"}
-        return ctrl.start_camera_stream()
+        return robot_controller.start_camera_stream()
 
     def stop_robot_stream(self, robot_id: Optional[str] = None) -> Dict[str, Any]:
         """Turn a single robot's camera stream off (other robots keep streaming)."""
-        ctrl = self.resolve(robot_id)
-        if ctrl is None:
+        robot_controller = self.get(robot_id)
+        if robot_controller is None:
             return {"ok": False, "error": "No robot available"}
-        return ctrl.stop_camera_stream()
+        return robot_controller.stop_camera_stream()
 
     def get_status_all(self) -> Dict[str, Any]:
         """Return per-robot status keyed by robot_id."""
         return {
-            robot_id: ctrl.get_status()
-            for robot_id, ctrl in self._robots.items()
+            robot_id: robot_controller.get_status()
+            for robot_id, robot_controller in self._robots.items()
         }
 
     # ------------------------------------------------------------------
@@ -271,11 +257,11 @@ class FleetController:
     # ------------------------------------------------------------------
 
     def _target(self, robot_id: Optional[str] = None) -> Optional[RobotController]:
-        return self.resolve(robot_id)
+        return self.get_robot(robot_id)
 
     @staticmethod
     def _tag(result: Optional[Dict[str, Any]], robot_id: Optional[str]) -> Dict[str, Any]:
-        """Attach the resolved robot_id to a response dict (status-only tagging)."""
+        """Attach the robot_id to a response dict (status-only tagging)."""
         if isinstance(result, dict):
             target = result.get("robot_id") or robot_id
             if target:
@@ -304,8 +290,8 @@ class FleetController:
     def stop_all(self) -> Dict[str, Any]:
         """Stop every robot in the fleet."""
         return {
-            robot_id: ctrl.stop()
-            for robot_id, ctrl in self._robots.items()
+            robot_id: robot_controller.stop()
+            for robot_id, robot_controller in self._robots.items()
         }
 
     # -- navigation --------------------------------------------------
@@ -376,11 +362,11 @@ class FleetController:
                 mesh = get_robot_nav_mesh_for(robot_id, cell_size=0.10, robot_radius=robot_radius)
                 ok = mesh.sync_from_stage()
                 # Keep the controller's drive controller in sync (if created).
-                ctrl = self._robots.get(robot_id)
-                if ctrl is not None:
-                    ctrl._nav_mesh = mesh
-                    if ctrl._drive is not None:
-                        ctrl._drive._nav_mesh = mesh
+                robot_controller = self._robots.get(robot_id)
+                if robot_controller is not None:
+                    robot_controller._nav_mesh = mesh
+                    if robot_controller._drive is not None:
+                        robot_controller._drive._nav_mesh = mesh
                 results[robot_id] = {"built": ok}
             except Exception as e:
                 carb.log_warn(f"[RobotFleet] build_nav_mesh_all failed for '{robot_id}': {e}")

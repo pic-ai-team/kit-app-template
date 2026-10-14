@@ -5,12 +5,23 @@ WAREHOUSE_KINDS = {"DOCK_TO_WAREHOUSE", "WAREHOUSE_TO_SHELF"}
 # service-robot tasks: a single route each (the warehouse robot's routes are chained, see stop_route / restock_route)
 SERVICE_ROUTES = {
     "SHELF_INSPECTION": "robot_shelf_analysis_snack_racks",
-    # ponytail: no dedicated cleanup route exists yet; reuse the incident-detection patrol
-    "INCIDENT_CLEANUP": "robot_incident_detection_route1",
 }
+STANDOFF_M = {"trash": 0.8, "spill": 0.8, "fire": 2.0}  # how far in front of an incident the robot works (fire: not in the flames)
+CLEANUP_S = 30.0  # the robot stands at the incident this long, then it is resolved
 ROBOT_IDS = {"warehouse": "warehouse_robot", "service": "service_robot"}  # backend robot name -> robot_config.json robot_id
 DOCK_POSITION = "robot_warehouse_dock"  # dock pickup + the robot's resting place (a nav point or a route, see sim_sync._drive)
 SERVICE_ROBOT_RESTING_POSITION = "robot_service_resting"
+
+def standoff_point(incident_xy, robot_xy, dist: float, flip: bool = False) -> tuple[float, float, float]:
+    """(x, y, yaw deg) of a spot `dist` m from the incident on the robot's side (the far side when `flip`), facing it."""
+    dx, dy = robot_xy[0] - incident_xy[0], robot_xy[1] - incident_xy[1]
+    n = math.hypot(dx, dy)
+    ux, uy = (dx / n, dy / n) if n > 1e-6 else (1.0, 0.0)
+    if flip:
+        ux, uy = -ux, -uy
+    x, y = incident_xy[0] + ux * dist, incident_xy[1] + uy * dist
+    return x, y, math.degrees(math.atan2(-uy, -ux))
+
 
 def backend_robot(kind: str) -> str:
     return "warehouse" if kind in WAREHOUSE_KINDS else "service"

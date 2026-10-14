@@ -20,7 +20,7 @@ from .usd_spawner import _cfg as _usd_cfg
 from .api_server import start_api_server, stop_api_server
 from .cctv_capture import get_cctv_capture
 from .sim.sim_sync import SimSync
-from .robots.robot_controller import get_robot_controller
+from .robots.robot_fleet import get_robot_fleet
 import carb
 
 def _stage_is_loaded() -> bool:
@@ -69,7 +69,7 @@ class Extension(omni.ext.IExt):
         # Defer fleet initialization until the stage event stream reports
         # OPENED with a non-anonymous root layer — then create all
         # USD-dependent components exactly once.
-        self._robot_fleet = get_robot_controller()
+        self._robot_fleet = get_robot_fleet()
         self._robot_init_done = False
         self._stage_event_sub = omni.usd.get_context().get_stage_event_stream().create_subscription_to_pop(
             self._on_stage_event
@@ -92,7 +92,7 @@ class Extension(omni.ext.IExt):
             return
         self._robot_init_done = True
         carb.log_info("[Extension] Stage loaded — initializing robot fleet")
-        # Initialize the robot fleet (get_robot_controller() returns the
+        # Initialize the robot fleet (get_robot_fleet() returns the
         # FleetController — one controller + staggered camera stream per
         # enabled robot in robot_config.json).
         backend_url = _usd_cfg.get("backend_url", "http://localhost:8000")

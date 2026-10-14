@@ -678,8 +678,7 @@ class RobotController:
 # ---------------------------------------------------------------------------
 # Robot entry points.
 #
-# get_robot_controller() is THE entry point: it returns the FleetController —
-# a single interface that spans the whole robot fleet.  It exposes the same
+# get_robot_fleet() is THE entry point: It exposes the same
 # per-robot commands as the old single-robot API (defaulting to the primary
 # robot when no robot_id is given) plus fleet-wide helpers (init_all,
 # shutdown_all, get_status_all, per-robot stream on/off).
@@ -711,18 +710,4 @@ def get_robot_controller_by_id(robot_id: Optional[str] = None) -> RobotControlle
     return ctrl
 
 
-def get_robot_controller():
-    """
-    Primary entry point — returns the **FleetController** (interface to all
-    robots).
-
-    The returned object spans the whole fleet: every command accepts an
-    optional ``robot_id`` (defaulting to the primary robot), and fleet-wide
-    helpers (``init_all``, ``shutdown_all``, ``get_status_all``, per-robot
-    stream on/off) are available.  Under the hood each robot is driven by its
-    own single ``RobotController`` (see get_robot_controller_by_id()).
-    """
-    # Lazy import to avoid a circular import (robot_fleet imports this module).
-    from .robot_fleet import get_robot_fleet
-    return get_robot_fleet()
 

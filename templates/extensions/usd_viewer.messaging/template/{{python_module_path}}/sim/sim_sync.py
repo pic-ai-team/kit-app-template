@@ -23,9 +23,10 @@ import omni.usd
 from pxr import Gf, UsdGeom
 
 from ..api_server import backend_url
-from ..robots.robot_controller import ROBOT_CONFIG_DATA, get_robot_controller
-from .sim_plan import (DOCK_POSITION, ROBOT_IDS, SERVICE_ROBOT_RESTING_POSITION, SERVICE_ROUTES, backend_robot, crate_sizes, diff_counts, plan_pickups,
-                       map_restock_route, map_warehouse_stop_route)
+from ..robots.robot_controller import ROBOT_CONFIG_DATA
+from ..robots.robot_fleet import get_robot_fleet
+from .sim_plan import (CLEANUP_S, DOCK_POSITION, ROBOT_IDS, SERVICE_ROBOT_RESTING_POSITION, SERVICE_ROUTES, STANDOFF_M, backend_robot, crate_sizes,
+                       diff_counts, plan_pickups, map_restock_route, map_warehouse_stop_route, standoff_point)
 from ..robots.robot_nav_mesh import configure_customers, set_customers
 from ..usd_spawner import _USD_BASE, _cfg, _warehouse_cargo, crate_packing, set_warehouse_capacity, slot_stop
 
@@ -264,6 +265,10 @@ class SimSync:
             elif kind == "delivery":
                 for units in crate_sizes(int(event["qty"]), crate_packing("dock")):
                     usd_spawner._spawn_crate("dock", event["sku"], units)
+            elif kind == "incident_spawn":
+                usd_spawner._on_incident_spawn_request({"incident_type": event["incident_type"], "incident_id": str(event["id"])})
+            elif kind == "incident_clear":
+                usd_spawner._on_incident_delete_request({"incident_id": str(event["id"])})
             elif kind == "spoilage":
                 if event.get("loc") == "shelf":
                     usd_spawner._delete_usd(event["sku"])
@@ -282,13 +287,13 @@ class SimSync:
     def _robot_positions(self) -> list:
         """xy of every live robot — customers must not spawn inside one."""
         try:
-            fleet = get_robot_controller()
+            robot_fleet = get_robot_fleet()
         except Exception:
             return []
         out = []
         for key in ROBOT_CONFIG_DATA:
             try:
-                pos = (fleet.get_robot(key).get_status() or {}).get("position")
+                pos = (robot_fleet.get_robot(key).get_status() or {}).get("position")
             except Exception:
                 continue
             if pos:
@@ -415,8 +420,8 @@ class SimSync:
         for c in state.get("customers", []):
             self._customer_spawn(usd_spawner, {"id": c["id"], "pos": c.get("pos"), "spots": c.get("spots"), "yaw": c.get("yaw"), "bought": {}})
 
-        # 4. incidents (count only; positions are chosen by Kit and are purely visual)
-        self._reconcile_incidents(usd_spawner, int(state.get("incidents", 0)))
+        # 4. incidents: the backend owns id + type, Kit picks where (purely visual; a respawn lands somewhere else)
+        self._reconcile_incidents(usd_spawner, state.get("incident_list", []))
         return drift
 
     async def _spawn_on_shelves(self, usd_spawner, sku: str, qty: int) -> int:
@@ -454,12 +459,13 @@ class SimSync:
                 break
 
     @staticmethod
-    def _reconcile_incidents(usd_spawner, want: int) -> None:
-        live = [i for i, v in usd_spawner._active_incidents.items() if v.get("incident_type") != "fire"]
-        for iid in live[want:]:
+    def _reconcile_incidents(usd_spawner, want: list[dict]) -> None:
+        kinds = {str(i["id"]): i["kind"] for i in want}
+        for iid in [i for i in usd_spawner._active_incidents if i not in kinds]:
             usd_spawner._on_incident_delete_request({"incident_id": iid})
-        for n in range(max(0, want - len(live))):
-            usd_spawner._on_incident_spawn_request({"incident_type": "spill" if n % 2 else "trash"})
+        for iid, kind in kinds.items():
+            if iid not in usd_spawner._active_incidents:
+                usd_spawner._on_incident_spawn_request({"incident_type": kind, "incident_id": iid})
 
     # --- robot tasks ------------------------------------------------------
     # One task at a time per robot (the backend guarantees it; the lock makes it hold across the settle below).
@@ -496,8 +502,9 @@ class SimSync:
     async def _run_locked(self, tid: int, task: dict, robot_id: str) -> bool:
         """-> True when the robot is idle afterwards and should drive home."""
         warehouse = backend_robot(task.get("kind", "")) == "warehouse"
+        if warehouse or task.get("kind") == "INCIDENT_CLEANUP":
+            await self._wait_events()  # a cleanup needs its incident spawned on the stage first
         if warehouse:
-            await self._wait_events()
             self._holds.add(tid)  # no await between the wait and the hold, so no reconcile slips in
         t0, ok, err = time.monotonic(), False, ""
         try:
@@ -516,8 +523,8 @@ class SimSync:
             carb.log_warn(f"[SimSync] task {tid} {task.get('kind')} blocked: {err}")
         duration = time.monotonic() - t0
         reason = err.split(":")[0] if err.split(":")[0] in ("customer_blocked", "unreachable") else ""
-        ctrl = get_robot_controller().get_robot(robot_id)
-        waited = round(getattr(ctrl, "waited_s", 0.0), 1)
+        robot_controller = get_robot_fleet().get_robot(robot_id)
+        waited = round(getattr(robot_controller, "waited_s", 0.0), 1)
         try:
             # hold the backend clock to 1 s/s from the moment the task closes until the robot is home (see _rest);
             # otherwise it fast-forwards through the settle below and customers despawn in one burst
@@ -535,7 +542,7 @@ class SimSync:
                 await asyncio.sleep(RESTOCK_PAUSE_S)  # the robot lingers at the shelf before driving on
             if leftover:  # the crate (rest of it, or all of it after a blocked trip) goes back before the next task
                 on_robot, units, stop = leftover
-                ctrl.reset_wait()  # the failed leg's blocked_reason / wait budget must not fail the way back
+                robot_controller.reset_wait()  # the failed leg's blocked_reason / wait budget must not fail the way back
                 err = await self._drive(robot_id, map_warehouse_stop_route(stop))
                 if err:
                     carb.log_warn(f"[SimSync] task {tid}: could not drive the crate back: {err}")
@@ -606,18 +613,18 @@ class SimSync:
             await _call("POST", "/api/sim/event", {"type": "rest_done", "robot": robot_id})
 
     @staticmethod
-    def _places(ctrl) -> dict:
+    def _places(robot_controller) -> dict:
         """Everything the robot can be sent to by name: nav points ({location, yaw}) and routes ({waypoints}). A point
         shadows a route of the same name."""
-        return {**ctrl.get_routes(), **ctrl.get_nav_positions()}
+        return {**robot_controller.get_routes(), **robot_controller.get_nav_positions()}
 
     async def _drive(self, robot_id: str, place: str, optional: bool = False) -> str:
         """Drive to a named nav point or run a named route to its end. -> "" when the robot arrived, else why not. An
         undefined name is a failure unless `optional` (then the leg is skipped)."""
-        fleet = get_robot_controller()
-        ctrl = fleet.get_robot(robot_id)
+        robot_fleet = get_robot_fleet()
+        robot_controller = robot_fleet.get_robot(robot_id)
         place = place.lower().strip().replace(" ", "_")  # the controller's own key normalisation
-        found = self._places(ctrl).get(place)
+        found = self._places(robot_controller).get(place)
         if not found:
             if optional:
                 return ""
@@ -627,37 +634,66 @@ class SimSync:
         waypoints = [found] if is_point else found.get("waypoints")
         if not waypoints:
             return f"{place} has no waypoints"
-        res = fleet.navigate_to_point(place, robot_id=robot_id) if is_point else fleet.navigate_route(place, robot_id=robot_id)
+        res = robot_fleet.navigate_to_point(place, robot_id=robot_id) if is_point else robot_fleet.navigate_route(place, robot_id=robot_id)
         if not res.get("ok"):
-            if ctrl.blocked_reason:
-                return f"{ctrl.blocked_reason}: {place}"
+            if robot_controller.blocked_reason:
+                return f"{robot_controller.blocked_reason}: {place}"
             return str(res.get("error") or "navigation refused (goal in a no-go zone?)")
+        return await self._await_arrival(robot_id, place, waypoints[-1]["location"][:2], route=not is_point)
+
+    async def _await_arrival(self, robot_id: str, label: str, goal_xy, route: bool = False) -> str:
+        """Wait for a started drive to end. -> "" when the robot stands within ARRIVE_TOL_M of goal_xy, else why not."""
+        robot_fleet = get_robot_fleet()
+        robot_controller = robot_fleet.get_robot(robot_id)
         deadline = time.monotonic() + TASK_TIMEOUT_S
         try:
-            while ctrl.is_busy():
+            while robot_controller.is_busy():
                 if time.monotonic() > deadline:
-                    fleet.stop(robot_id=robot_id)
-                    return f"timeout on {place}"
+                    robot_fleet.stop(robot_id=robot_id)
+                    return f"timeout on {label}"
                 await asyncio.sleep(0.25)
         except asyncio.CancelledError:
-            fleet.stop(robot_id=robot_id)  # cancelled (run ended / superseded): don't leave the robot driving on
+            robot_fleet.stop(robot_id=robot_id)  # cancelled (run ended / superseded): don't leave the robot driving on
             raise
-        if ctrl.blocked_reason:  # waited max_wait_s for customers to clear, or no route exists even without them
-            return f"{ctrl.blocked_reason}: {place}"
-        if not is_point and ctrl.route_aborted:  # an unreachable waypoint ends a route silently with the robot idle
-            return f"{place} aborted: unreachable waypoint"
-        x, y = waypoints[-1]["location"][:2]
-        pos = ctrl.get_status().get("position")
+        if robot_controller.blocked_reason:  # waited max_wait_s for customers to clear, or no route exists even without them
+            return f"{robot_controller.blocked_reason}: {label}"
+        if route and robot_controller.route_aborted:  # an unreachable waypoint ends a route silently with the robot idle
+            return f"{label} aborted: unreachable waypoint"
+        x, y = goal_xy
+        pos = robot_controller.get_status().get("position")
         if pos and math.hypot(pos[0] - x, pos[1] - y) > ARRIVE_TOL_M:
-            return f"{place}: stopped {math.hypot(pos[0] - x, pos[1] - y):.1f} m short of its end"
+            return f"{label}: stopped {math.hypot(pos[0] - x, pos[1] - y):.1f} m short of its end"
         return ""
+
+    async def _execute_cleanup(self, task: dict, robot_id: str) -> tuple[bool, str]:
+        """Drive to a stand-off point in front of the incident (Kit knows where it is), work there CLEANUP_S, done.
+        The backend clears the incident when it applies the completed task."""
+        usd = self._get_usd_spawner()
+        incident = usd._active_incidents.get(str(task.get("incident_id"))) if usd else None
+        if not incident or "position" not in incident:
+            return False, "incident_gone"
+        robot_fleet = get_robot_fleet()
+        robot_controller = robot_fleet.get_robot(robot_id)
+        pos = robot_controller.get_status().get("position") or incident["position"]
+        err = "navigation refused (goal in a no-go zone?)"
+        for flip in (False, True):  # robot's side first, then the far side
+            x, y, yaw = standoff_point(incident["position"][:2], pos[:2], STANDOFF_M.get(incident["incident_type"], 0.8), flip)
+            if robot_fleet.navigate_to_coords(x, y, yaw, robot_id=robot_id).get("ok"):
+                err = await self._await_arrival(robot_id, f"incident {task['incident_id']}", (x, y))
+                break
+        if err:
+            return False, err
+        await asyncio.sleep(CLEANUP_S)
+        return True, ""
 
     async def _execute(self, task: dict, robot_id: str) -> tuple[bool, str]:
         kind = task["kind"]
-        ctrl = get_robot_controller().get_robot(robot_id)  # None if the robot is not configured
-        if ctrl is None or not ctrl._initialized:
+        robot_controller = get_robot_fleet().get_robot(robot_id)  # None if the robot is not configured
+        if robot_controller is None or not robot_controller._initialized:
             return False, f"robot {robot_id} not configured or not initialised (stage loaded?)"
-        ctrl.reset_wait()  # one customer-wait budget per task
+        robot_controller.reset_wait()  # one customer-wait budget per task
+        if kind == "INCIDENT_CLEANUP":
+            return await self._execute_cleanup(task, robot_id)
         if kind in SERVICE_ROUTES:
             err = await self._drive(robot_id, SERVICE_ROUTES[kind])
             return not err, err
@@ -673,7 +709,7 @@ class SimSync:
         crate (cooling has no slots, stack not built) still drives."""
         kind, sku, qty, storage = task["kind"], task.get("sku"), int(task.get("qty", 0)), task.get("storage", "normal")
         usd, putaway = self._get_usd_spawner(), kind == "DOCK_TO_WAREHOUSE"
-        places = self._places(get_robot_controller().get_robot(robot_id))
+        places = self._places(get_robot_fleet().get_robot(robot_id))
         trips = plan_pickups(usd._crates_of("dock" if putaway else storage, sku), qty) if usd and sku else []
         for path, take, units, stop in trips or [(None, 0, 0, storage)]:
             # ponytail: a putaway moves whole crates; a clamped last crate is corrected by the reconcile after completion

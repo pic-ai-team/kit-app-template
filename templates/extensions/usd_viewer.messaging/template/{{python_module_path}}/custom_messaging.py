@@ -20,7 +20,7 @@ from .agent_client import AgentClient, AgentAction, ChatRequest, AgentResponse
 from .camera_navigation import get_camera_navigation, CameraNavigation
 from .usd_spawner import UsdSpawner
 from .fire_incident_manager import FireIncidentManager
-from .robots.robot_controller import get_robot_controller
+from .robots.robot_fleet import get_robot_fleet
 
 
 class CustomMessageManager:
@@ -38,7 +38,7 @@ class CustomMessageManager:
         self._agent_backend_url = agent_backend_url.rstrip('/')
         self._usd_spawner = UsdSpawner()
         self._fire_manager = FireIncidentManager()
-        self._robot_controller = get_robot_controller()
+        self._robot_fleet = get_robot_fleet()
         self._pending_requests: Dict[str, Dict[str, Any]] = {}  # Track pending chat requests
 
         # Camera position tracking (per session)
@@ -1187,15 +1187,15 @@ class CustomMessageManager:
         # Initialize the robot fleet and pick the target robot for this run.
         self._init_robot()
         robot_id = payload.get("robot_id")  # optional; defaults to primary
-        fleet = self._robot_controller
-        rc = fleet.resolve(robot_id)  # a concrete single-robot RobotController
-        if rc is None:
+        fleet = self._robot_fleet
+        robot_controller = fleet.get_robot(robot_id)  # a concrete single-robot RobotController
+        if robot_controller is None:
             return _err(f"Robot '{robot_id}' not available for shelf analysis")
-        rc.reload_from_disk()
+        robot_controller.reload_from_disk()
 
         # Resolve route from robot routes (robot_shelf_analysis_* prefix)
         route_key = route_name.lower().strip().replace(" ", "_")
-        routes = rc.get_routes()
+        routes = robot_controller.get_routes()
         route_data = routes.get(route_key)
         if not route_data:
             return _err(f"Route '{route_name}' not found in robot routes")
@@ -1210,13 +1210,13 @@ class CustomMessageManager:
         )
 
         # Build nav mesh if not already built
-        if rc._nav_mesh and not rc._nav_mesh.is_built:
-            rc.build_nav_mesh()
+        if robot_controller._nav_mesh and not robot_controller._nav_mesh.is_built:
+            robot_controller.build_nav_mesh()
 
         backend = self._agent_client._base_url
 
         # Save robot start position so we can navigate back (not teleport)
-        start_pos = rc._drive.get_position()  # (x, y, z, yaw)
+        start_pos = robot_controller._drive.get_position()  # (x, y, z, yaw)
 
         # Collect per-waypoint raw results before merging
         wp_raw_results = []
@@ -1231,7 +1231,7 @@ class CustomMessageManager:
             )
 
             # 1. Navigate robot to waypoint and wait for arrival
-            arrived = await rc.navigate_to_and_wait(
+            arrived = await robot_controller.navigate_to_and_wait(
                 location[0], location[1], target_yaw=yaw, timeout=120.0
             )
             if not arrived:
@@ -1244,7 +1244,7 @@ class CustomMessageManager:
             await asyncio.sleep(0.5)
 
             # 2. Capture high-res frame from robot camera
-            result = await rc.capture_frame_full_res(
+            result = await robot_controller.capture_frame_full_res(
                 width=cam_width, height=cam_height, quality=cam_quality
             )
             frame_b64 = result.get("frame") if result.get("ok") else None
@@ -1315,7 +1315,7 @@ class CustomMessageManager:
                 f"[AutoShelfAnalysis] Analysis complete — navigating robot back to "
                 f"({start_pos[0]:.0f}, {start_pos[1]:.0f})"
             )
-            await rc.navigate_to_and_wait(
+            await robot_controller.navigate_to_and_wait(
                 start_pos[0], start_pos[1],
                 target_yaw=start_pos[3],
                 timeout=120.0,
@@ -2080,7 +2080,7 @@ class CustomMessageManager:
 
     def _init_robot(self):
         """Lazy-initialize the robot fleet and wire up status push (all robots)."""
-        fleet = self._robot_controller  # fleet interface to all robots
+        fleet = self._robot_fleet  # fleet interface to all robots
         fleet.init_all(backend_url=self._agent_backend_url)
         # Each robot's status callback already tags its payload with robot_id,
         # so a single shared push handler works for the whole fleet.
@@ -2103,15 +2103,15 @@ class CustomMessageManager:
         degrees = float(payload.get('degrees', 90.0))
         robot_id = payload.get('robot_id')  # optional; defaults to primary
 
-        rc = self._robot_controller
+        robot_fleet = self._robot_fleet
         if command == 'forward':
-            result = rc.move_forward(distance, robot_id=robot_id)
+            result = robot_fleet.move_forward(distance, robot_id=robot_id)
         elif command == 'backward':
-            result = rc.move_backward(distance, robot_id=robot_id)
+            result = robot_fleet.move_backward(distance, robot_id=robot_id)
         elif command == 'turn_left':
-            result = rc.turn_left(degrees, robot_id=robot_id)
+            result = robot_fleet.turn_left(degrees, robot_id=robot_id)
         elif command == 'turn_right':
-            result = rc.turn_right(degrees, robot_id=robot_id)
+            result = robot_fleet.turn_right(degrees, robot_id=robot_id)
         else:
             result = {'ok': False, 'error': f'Unknown command: {command}'}
 
@@ -2123,13 +2123,13 @@ class CustomMessageManager:
     def _on_robot_stop(self, event: carb.events.IEvent):
         self._init_robot()
         robot_id = getattr(event, "payload", {}).get('robot_id')
-        result = self._robot_controller.stop(robot_id=robot_id)
+        result = self._robot_fleet.stop(robot_id=robot_id)
         get_eventdispatcher().dispatch_event("robotCommandResponse", payload=result)
 
     def _on_robot_reset(self, event: carb.events.IEvent):
         self._init_robot()
         robot_id = getattr(event, "payload", {}).get('robot_id')
-        result = self._robot_controller.reset(robot_id=robot_id)
+        result = self._robot_fleet.reset(robot_id=robot_id)
         get_eventdispatcher().dispatch_event("robotCommandResponse", payload=result)
 
     def _on_robot_navigate_to_point(self, event: carb.events.IEvent):
@@ -2137,7 +2137,7 @@ class CustomMessageManager:
         payload = event.payload
         name = payload.get('name', '')
         robot_id = payload.get('robot_id')
-        result = self._robot_controller.navigate_to_point(name, robot_id=robot_id)
+        result = self._robot_fleet.navigate_to_point(name, robot_id=robot_id)
         get_eventdispatcher().dispatch_event("robotCommandResponse", payload=result)
 
     def _on_robot_navigate_route(self, event: carb.events.IEvent):
@@ -2145,20 +2145,20 @@ class CustomMessageManager:
         payload = event.payload
         route_name = payload.get('name', '')
         robot_id = payload.get('robot_id')
-        result = self._robot_controller.navigate_route(route_name, robot_id=robot_id)
+        result = self._robot_fleet.navigate_route(route_name, robot_id=robot_id)
         get_eventdispatcher().dispatch_event("robotCommandResponse", payload=result)
 
     def _on_robot_get_status(self, event: carb.events.IEvent):
         self._init_robot()
         robot_id = getattr(event, "payload", {}).get('robot_id')
-        status = self._robot_controller.get_status(robot_id=robot_id)
+        status = self._robot_fleet.get_status(robot_id=robot_id)
         get_eventdispatcher().dispatch_event("robotStatusResponse", payload=status)
 
     def _on_robot_build_nav_mesh(self, event: carb.events.IEvent):
         self._init_robot()
         robot_id = getattr(event, "payload", {}).get('robot_id')
         if robot_id:
-            info = self._robot_controller.build_nav_mesh(robot_id=robot_id)
+            info = self._robot_fleet.build_nav_mesh(robot_id=robot_id)
             get_eventdispatcher().dispatch_event(
                 "robotStatusResponse",
                 payload={"nav_mesh": info, "robot_id": robot_id},
@@ -2166,7 +2166,7 @@ class CustomMessageManager:
         else:
             # No target → rebuild the shared grid + every robot's inflated view
             # in a single stage scan.
-            results = self._robot_controller.build_nav_mesh_all()
+            results = self._robot_fleet.build_nav_mesh_all()
             get_eventdispatcher().dispatch_event(
                 "robotStatusResponse",
                 payload={"nav_mesh_all": results},
@@ -2181,7 +2181,7 @@ class CustomMessageManager:
 
         async def _do():
             # Capture low resolution camera frame to send over webRTC
-            result = await self._robot_controller.capture_frame_low_res(
+            result = await self._robot_fleet.capture_frame_low_res(
                 width=width, quality=quality, robot_id=robot_id
             )
             get_eventdispatcher().dispatch_event("robotCaptureResponse", payload=result)
@@ -2191,23 +2191,23 @@ class CustomMessageManager:
     def _on_robot_get_nav_positions(self, event: carb.events.IEvent):
         self._init_robot()
         robot_id = getattr(event, "payload", {}).get('robot_id')
-        self._robot_controller.reload_from_disk(robot_id=robot_id)
-        positions = self._robot_controller.get_nav_positions(robot_id=robot_id)
-        resolved = self._robot_controller.resolve(robot_id)
+        self._robot_fleet.reload_from_disk(robot_id=robot_id)
+        positions = self._robot_fleet.get_nav_positions(robot_id=robot_id)
+        robot_controller = self._robot_fleet.get_robot(robot_id)
         get_eventdispatcher().dispatch_event(
             "robotNavPositionsResponse",
-            payload={"positions": positions, "robot_id": getattr(resolved, "robot_id", robot_id)},
+            payload={"positions": positions, "robot_id": getattr(robot_controller, "robot_id", robot_id)},
         )
 
     def _on_robot_get_routes(self, event: carb.events.IEvent):
         self._init_robot()
         robot_id = getattr(event, "payload", {}).get('robot_id')
-        self._robot_controller.reload_from_disk(robot_id=robot_id)
-        routes = self._robot_controller.get_routes(robot_id=robot_id)
-        resolved = self._robot_controller.resolve(robot_id)
+        self._robot_fleet.reload_from_disk(robot_id=robot_id)
+        routes = self._robot_fleet.get_routes(robot_id=robot_id)
+        robot_controller = self._robot_fleet.get_robot(robot_id)
         get_eventdispatcher().dispatch_event(
             "robotRoutesResponse",
-            payload={"routes": routes, "robot_id": getattr(resolved, "robot_id", robot_id)},
+            payload={"routes": routes, "robot_id": getattr(robot_controller, "robot_id", robot_id)},
         )
 
     def _on_robot_get_robots(self, event: carb.events.IEvent):
@@ -2225,7 +2225,7 @@ class CustomMessageManager:
     def _on_robot_get_grid_data(self, event: carb.events.IEvent):
         self._init_robot()
         robot_id = getattr(event, "payload", {}).get('robot_id')
-        grid_data = self._robot_controller.get_grid_data(robot_id=robot_id)
+        grid_data = self._robot_fleet.get_grid_data(robot_id=robot_id)
         if grid_data:
             get_eventdispatcher().dispatch_event("robotGridDataResponse", payload=grid_data)
         else:
@@ -2399,10 +2399,10 @@ class CustomMessageManager:
             self._last_camera_positions.clear()
 
             # 4. Reset robot fleet (tear down per-robot controllers + streams)
-            if self._robot_controller:
+            if self._robot_fleet:
                 try:
-                    self._robot_controller.shutdown_all()
-                    self._robot_controller = get_robot_controller()
+                    self._robot_fleet.shutdown_all()
+                    self._robot_fleet = get_robot_fleet()
                     carb.log_info("[ReloadStage] Robot fleet reset")
                 except Exception as e:
                     carb.log_warn(f"[ReloadStage] Robot reset error: {e}")
@@ -2503,9 +2503,9 @@ class CustomMessageManager:
             self._fire_manager = None
 
         # Shut down robot fleet
-        if self._robot_controller:
-            self._robot_controller.shutdown_all()
-            self._robot_controller = None
+        if self._robot_fleet:
+            self._robot_fleet.shutdown_all()
+            self._robot_fleet = None
 
         # Clean up subscriptions
         for sub in self._subscriptions:

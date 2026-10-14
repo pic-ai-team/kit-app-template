@@ -2915,9 +2915,9 @@ class UsdSpawner:
             all_types = list(INCIDENT_ASSETS.keys()) + ["fire"]
             incident_type = random.choice(all_types)
 
-        # Create an incident_id
+        # Create an incident_id (the simulation passes its own so both sides can refer to the same incident)
         import time as _time
-        incident_id = f"{incident_type}_{int(_time.time() * 1000)}"
+        incident_id = payload.get("incident_id") or f"{incident_type}_{int(_time.time() * 1000)}"
         # Fire incidents use Flow prims, not USD assets — delegate
         if incident_type == "fire":
             position = self._pick_random_ground_position()
@@ -2932,7 +2932,7 @@ class UsdSpawner:
 
             # Call agent backend so it can notify the store manager (no body required)
             self._send_to_backend("/api/fire-alert", "POST", {})
-            self._active_incidents[incident_id] = {"incident_type": "fire"}
+            self._active_incidents[incident_id] = {"incident_type": "fire", "position": [position[0], position[1], position[2]]}
             return {"success": True, "incident_id": incident_id, "incident_type": incident_type}
 
         # Resolve incident type → asset key
@@ -2969,7 +2969,8 @@ class UsdSpawner:
                              round(position[2], 3)],
                 "error": "",
             })
-            self._active_incidents[incident_id] = {"incident_type": incident_type, "prim_path": prim_path}
+            self._active_incidents[incident_id] = {"incident_type": incident_type, "prim_path": prim_path,
+                                                   "position": [position[0], position[1], position[2]]}
             return {"success": True, "incident_id": incident_id, "incident_type": incident_type}
         except Exception as exc:
             carb.log_error(f"[UsdSpawner] Incident spawn failed: {exc}")
