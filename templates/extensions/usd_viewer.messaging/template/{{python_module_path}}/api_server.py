@@ -283,23 +283,19 @@ class APIServer:
         from aiohttp import web
 
         try:
-            mgr = None
-            try:
-                from . import custom_messaging as _cm_mod
-                mgr = getattr(_cm_mod, '_manager_instance', None)
-            except Exception:
-                pass
+            from .robots.robot_fleet import get_robot_fleet
 
-            if mgr is None:
+            robot_id = request.query.get("robot_id")  # optional; defaults to primary
+            robot_controller = get_robot_fleet().get_robot(robot_id)
+            if robot_controller is None:
                 return web.json_response(
-                    {"error": "CustomMessageManager not available", "routes": {}, "count": 0},
-                    status=503,
+                    {"error": f"Robot '{robot_id}' not available", "routes": {}, "count": 0},
+                    status=404,
                 )
 
-            # Initialize robot controller and reload routes from disk
-            mgr._init_robot()
-            mgr._robot_controller.reload_from_disk()
-            routes = mgr._robot_controller.get_shelf_analysis_routes()
+            # Reload routes from disk
+            robot_controller.reload_from_disk()
+            routes = robot_controller.get_shelf_analysis_routes()
 
             return web.json_response({
                 "routes": {
@@ -337,23 +333,19 @@ class APIServer:
         from aiohttp import web
 
         try:
-            mgr = None
-            try:
-                from . import custom_messaging as _cm_mod
-                mgr = getattr(_cm_mod, '_manager_instance', None)
-            except Exception:
-                pass
+            from .robots.robot_fleet import get_robot_fleet
 
-            if mgr is None:
+            robot_id = request.query.get("robot_id")  # optional; defaults to primary
+            robot_controller = get_robot_fleet().get_robot(robot_id)
+            if robot_controller is None:
                 return web.json_response(
-                    {"error": "CustomMessageManager not available", "routes": {}, "count": 0},
-                    status=503,
+                    {"error": f"Robot '{robot_id}' not available", "routes": {}, "count": 0},
+                    status=404,
                 )
 
-            # Initialize robot controller and reload routes from disk
-            mgr._init_robot()
-            mgr._robot_controller.reload_from_disk()
-            routes = mgr._robot_controller.get_incident_detection_routes()
+            # Reload routes from disk
+            robot_controller.reload_from_disk()
+            routes = robot_controller.get_incident_detection_routes()
 
             return web.json_response({
                 "routes": {
@@ -400,6 +392,8 @@ class APIServer:
 
             return web.json_response(navigation_result)
 
+        except ValueError as e:  # unknown robot_id
+            return web.json_response({"success": False, "error": str(e)}, status=404)
         except Exception as e:
             carb.log_error(f"[APIServer] Robot navigate route error: {e}")
             import traceback
@@ -418,6 +412,8 @@ class APIServer:
             robot_fleet = get_robot_fleet()
             status = robot_fleet.get_status(robot_id=robot_id)
             return web.json_response(status)
+        except ValueError as e:  # unknown robot_id
+            return web.json_response({"error": str(e)}, status=404)
         except Exception as e:
             carb.log_error(f"[APIServer] Robot status error: {e}")
             return web.json_response({"error": str(e)}, status=500)
@@ -431,6 +427,8 @@ class APIServer:
             robot_fleet = get_robot_fleet()
             result = robot_fleet.stop(robot_id=robot_id)
             return web.json_response(result)
+        except ValueError as e:  # unknown robot_id
+            return web.json_response({"error": str(e)}, status=404)
         except Exception as e:
             carb.log_error(f"[APIServer] Robot couldn't be stopped: {e}")
             return web.json_response({"error": str(e)}, status=500)
@@ -445,6 +443,8 @@ class APIServer:
             robot_fleet.stop(robot_id=robot_id)
             result = robot_fleet.return_to_base(robot_id=robot_id)
             return web.json_response(result)
+        except ValueError as e:  # unknown robot_id
+            return web.json_response({"error": str(e)}, status=404)
         except Exception as e:
             carb.log_error(f"[APIServer] Robot couldn't return to base: {e}")
             return web.json_response({"error": str(e)}, status=500)
@@ -458,6 +458,8 @@ class APIServer:
             robot_fleet = get_robot_fleet()
             status = robot_fleet.get_camera_stream_status(robot_id=robot_id)
             return web.json_response({"stream": status})
+        except ValueError as e:  # unknown robot_id
+            return web.json_response({"error": str(e)}, status=404)
         except Exception as e:
             carb.log_error(f"[APIServer] Robot camera status error: {e}")
             return web.json_response({"error": str(e)}, status=500)

@@ -15,6 +15,7 @@ import os
 import random
 import re
 import time
+import urllib.request
 
 import carb
 import carb.events
@@ -24,402 +25,50 @@ import omni.usd
 from carb.eventdispatcher import get_eventdispatcher
 from pxr import Gf, Sdf, Usd, UsdGeom
 
-
-# ---------------------------------------------------------------------------
-# Hardcoded asset library — keys are canonical names the agent can reference.
-# Paths should be absolute, relative to the Kit app root, or Omniverse URLs.
-# The agent backend resolves natural-language names ("recycle bin") to a key
-# in this dict and sends it via metadata.usd_path.
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
-# Config — load paths from usd_config.json (sits next to this file).
-# Edit usd_config.json to point at the correct USD directory for your machine.
-# ---------------------------------------------------------------------------
-_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "usd_config.json")
-try:
-    with open(_CONFIG_PATH) as _f:
-        _cfg = json.load(_f)
-except Exception as _cfg_err:
-    import carb as _carb_early
-    _carb_early.log_warn(f"[UsdSpawner] Could not load usd_config.json: {_cfg_err} — using built-in defaults")
-    _cfg = {}
-
-_USD_BASE         = _cfg.get("usd_base",         "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/assets/usd")
-_USD_ASSETS       = _cfg.get("usd_assets",       "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/assets/usd")
-_INVENTORY_FILE   = _cfg.get("inventory_file",   "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/assets/asset_list_shop_already.json")
-_STAGE_PRIMS_FILE = _cfg.get("stage_prims_file", "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/assets/stage_prims.json")
-_shelf_rowS_FILE  = _cfg.get("shelf_rows_file",  "/home/aicenter/adrian/local-omniverse/omniverse-vs-agent-backend/assets/shelf_rows.json")
-
-# ---------------------------------------------------------------------------
-# Incident spawn zones — rectangles on the ground plane (floor level) where
-# incident objects (trash, spills, fire) can be randomly placed.
-# Each zone is (x_min, x_max, z_min, z_max) for Y-up stages, in meters.
-# These should be aisle / open-floor areas, NOT inside shelves.
-# Edit or extend this list to match your store layout.
-# ---------------------------------------------------------------------------
-_INCIDENT_SPAWN_ZONES: list[tuple[float, float, float, float]] = _cfg.get("incident_spawn_zones",
-[
-    [-0.80, -0.20, -2.00, 10.00], # Main aisle
-    [-6.20, -5.10, -1.80, 14.00] # Drinks aisle
-])
-
-carb.log_info(f"[UsdSpawner] Using incident spawn zones: {_INCIDENT_SPAWN_ZONES}")
-
-# Incident asset keys — maps incident type name → asset key in ASSET_LIBRARY
-INCIDENT_ASSETS: dict[str, str] = {
-    "trash":  "trash",
-    "spill":  "spilled_coffee",
-}
-
-# ---------------------------------------------------------------------------
-# Warehouse crate configuration (visual side only — the backend tracks items, not crates).
-# Crates are programmatic UsdGeom.Cube prims under CRATE_ROOT, each tagged with custom data
-# asset_key / unit_count / location ("dock"|"normal"|"cooling"|"robot") so the stage scan can
-# build the backend's item twin.
-# ---------------------------------------------------------------------------
-WAREHOUSE_ROBOT_PRIM_PATH: str = _cfg.get("warehouse_robot_prim_path", "/World/Robots/ridgeback_franka")
-# Parent prim for crate prims Kit spawns.
-CRATE_ROOT = "/World/Crates"
-WAREHOUSE_CRATE_CAPACITY: int = int(_cfg.get("crate_capacity", 10))          # items/crate, last-resort only (see crate_packing)
-WAREHOUSE_CRATE_SIZE = _cfg.get("warehouse_crate_size", [0.55, 0.40, 0.40])  # fallback cube [len, width, height], meters (x,y,z)
-WAREHOUSE_CRATE_SLOTS: dict = _cfg.get("warehouse_crate_slots", {"dock": [], "normal": [], "cooling": []})
-WAREHOUSE_CRATE_ROTATIONS: dict = _cfg.get("warehouse_crate_rotations", {})  # location -> yaw degrees about the up (z) axis
+# _USD_BASE, crate_packing and set_warehouse_capacity are not used here: re-exported for sim/sim_sync.py
+from .asset_config import (  # noqa: F401
+    ASSET_LIBRARY,
+    CARGO_MOUNT_PRIM,
+    CARGO_MOUNT_TRANSLATE,
+    CARGO_MOUNT_YAW,
+    CRATE_ROOT,
+    INCIDENT_ASSETS,
+    WAREHOUSE_CRATE_ROTATIONS,
+    WAREHOUSE_CRATE_SIZE,
+    WAREHOUSE_CRATE_SLOTS,
+    WAREHOUSE_CRATE_USD,
+    _BRAND_GROUPS,
+    _INCIDENT_SPAWN_ZONES,
+    _INVENTORY_FILE,
+    _KEY_TO_STEM,
+    _STAGE_PRIMS_FILE,
+    _USD_BASE,
+    _STEM_TO_KEY,
+    _cfg,
+    _custom_data,
+    _gap_cluster,
+    _load_rotation_corrections,
+    _load_scale_corrections,
+    _resolve_prim_key,
+    _round_slot_position,
+    _save_rotation_corrections,
+    _save_scale_corrections,
+    _shelf_rowS_FILE,
+    _warehouse_cargo,
+    crate_packing,
+    set_warehouse_capacity,
+    slot_stop,
+)
+from .restock import RestockMixin
+from .sim.shelf_stack import delete_key
 
 
-WAREHOUSE_CAPACITY: dict[str, int] = {}
-def set_warehouse_capacity(caps: dict | None) -> None:
-    if caps:
-        WAREHOUSE_CAPACITY.update({k: int(v) for k, v in caps.items()})
+def _translate_op(xformable):
+    """The translate xform op of a UsdGeom.Xformable, None if it has none."""
+    return next((o for o in xformable.GetOrderedXformOps() if o.GetOpType() == UsdGeom.XformOp.TypeTranslate), None)
 
 
-def crate_packing(location: str) -> int:
-    """Items per crate for `location`: ceil(backend capacity / that location's slot count).
-
-    Sized against the ceiling rather than current stock so full stock still renders, since the
-    backend clamps items per location to its own capacity. Until the first state pull (or for a
-    location with no slots, e.g. cooling) we fall back to crate_capacity.
-    """
-    n_slots = len(WAREHOUSE_CRATE_SLOTS.get(location) or [])
-    cap = WAREHOUSE_CAPACITY.get(location, 0)
-    return max(1, -(-cap // n_slots)) if n_slots and cap else WAREHOUSE_CRATE_CAPACITY
-
-
-_crate_usd_file = _cfg.get("warehouse_crate_usd_file", "")  # relative to usd_base, like ASSET_LIBRARY entries
-WAREHOUSE_CRATE_USD: str = (_crate_usd_file if os.path.isabs(_crate_usd_file)
-                            else os.path.join(_USD_BASE, _crate_usd_file)) if _crate_usd_file else ""
-
-# Where a carried crate sits: it is re-created under `prim` with this local pose (translate in m, yaw in deg about z),
-# so it moves with the robot without any per-frame follow.
-_mount = _cfg.get("warehouse_robot_cargo_mount") or {}
-
-try:
-    CARGO_MOUNT_PRIM: str = _mount["prim"]
-    CARGO_MOUNT_TRANSLATE: list = _mount["translate"]
-    CARGO_MOUNT_YAW: float = float(_mount.get("yaw", 0.0))
-except (KeyError, ValueError, TypeError) as err:
-    carb.log_error(f"[USD_SPAWNER] Invalid/missing warehouse cargo mount config: {err}")
-    raise ValueError(err)
-
-def _round_slot_position(pos) -> tuple:
-    return (round(pos[0], 3), round(pos[1], 3), round(pos[2], 3))
-
-
-# slot position -> the robot stop that reaches it (optional 4th element of a slot, e.g. "normal1")
-_SLOT_STOP: dict = {_round_slot_position(s): s[3] for slots in WAREHOUSE_CRATE_SLOTS.values() for s in slots if len(s) > 3}
-
-
-def slot_stop(location: str, pos) -> str:
-    """Robot stop for a crate slot; locations whose slots carry no tag are their own stop ('dock', 'cooling')."""
-    return _SLOT_STOP.get(_round_slot_position(pos), location)
-
-
-# Crates currently riding on the warehouse robot: {path on the robot: {asset_key, units, location, pos}},
-# where location/pos is the slot they were taken from (for _put_crate).
-_warehouse_cargo: dict = {}
-
-ASSET_LIBRARY: dict[str, str] = {
-    **{k: f"{_USD_BASE}/{f}" for k, f in [
-        # Incidents
-        ("spilled_coffee",           "Spilled_Coffee.usdz"),
-        ("trash",                    "Trash.usdz"),
-        # Tea & Milk Tea
-        ("lipton_milktea",           "Lipton_Milktea.usdz"),
-        ("lipton_iced_tea",          "Lipton_Fruit_Iced_Tea.usdz"),
-        ("nittotea_milktea",         "NittoTea_Royal_Milktea.usdz"),
-        ("freshdel_strawberry_tea",  "FreshDelight_Strawberry_MilkTea.usdz"),
-        ("freshdel_coco_tea",        "FreshDelight_Coco_MilkTea.usdz"),
-        ("dezheng_oolong_tea",       "De_Zheng_Roasted_Oolong_Milk_Tea.usdz"),
-        ("afternoon_cream_milktea",  "AfternoonTeaTime_Heavy_Cream_Milktea.usdz"),
-        ("afternoon_jasmine_tea",    "AfternoonTeaTime_Heavy_Cream_Jasmine_Milktea.usdz"),
-        ("real_leaf_green_tea",      "Real_Leaf_Green_Tea_Gyokuro.usdz"),
-        ("real_leaf_green_tea_pet",  "Real_Leaf_Green_Tea_Gyokuro_PET580.usdz"),
-        ("chai_li_won_green_tea",    "Chai_Li_Won_Taiwanese_Green_Tea_PET975.usdz"),
-        ("maixiang_black_tea",       "MaiXiang_Black_Tea_TP375.usdz"),
-        ("yuancui_black_tea",        "yuancui_black_tea.usdz"),
-        ("jasmine_guava_green_tea",  "JasmineTeaGarden_Guava_Lemon_Greentea.usdz"),
-        ("jasmine_apple_black_tea",  "JasmineTeaGarden_Apple_Black_tea.usdz"),
-        ("honey_apple_orange_tea",   "Honey_Apple_Orange_GreyTea.usdz"),
-        ("green_drink",              "green_drink.usdz"),
-        # Soy Milk & Oat
-        ("uni_soymilk",              "Uni_Sunshine_SoyMilk.usdz"),
-        ("uni_brownrice_milk",       "Uni_Sunshine_BrownRiceMilk.usdz"),
-        ("kuangchuan_black_soymilk", "KuangChuan_Sugarfree_BlackSoyMilk.usdz"),
-        ("kuangchuan_soymilk",       "KuangChuan_Milk_SoyMilk.usdz"),
-        ("fuhang_soymilk",           "FuHang_SoyMilk_Unsweetened.usdz"),
-        ("kuangchuan_soymilk_357",   "Kuang_Chuan_Unsweetened_SoyMilk_357ml.usdz"),
-        ("quaker_soymilk_oat",       "Quaker_SoyMilkOatdrink.usdz"),
-        ("agv_milk_oat",             "A_G_V_MilkOatdrink.usdz"),
-        ("agv_honey_oat",            "A_G_V_HoneyOatdrink.usdz"),
-        ("agv_milk_peanut",          "AGV_Milk_Peanut_Can340.usdz"),
-        ("g_nut_milk",               "g_nut_milk.usdz"),
-        # Juice & Yogurt
-        ("jinjin_asparagus_juice",   "JinJin_Asparagus_Juice.usdz"),
-        ("guava_mixed_juice",        "Fresh_Picked_Orchard_Guava_Mixed_Juice.usdz"),
-        ("pomi_fruit_veg_juice",     "Pomi_Oneday_Fruit_Vegetable_Juice.usdz"),
-        ("ab_strawberry_yogurt",     "ab_strawberry_yogurt.usdz"),
-        # Sports & Water
-        ("pocari_sweat",             "A_Pocari_Sweat_PET580.usdz"),
-        ("supersup_sports_drink",    "A_SuperSup_Sports_Drink_PET590.usdz"),
-        ("heysong_fin_drink",        "A_HeySong_FIN_Supply_Drink_PET580.usdz"),
-        ("staycool_charcoal_water",  "StayCool_Alkaline_Bamboo_Charcoal_Water_PET700.usdz"),
-        ("uni_h2o_water",            "UNI_H2O_Pure_Water_PET600.usdz"),
-        ("ufc_coconut_water",        "UFC_Refresh_CoconutWater.usdz"),
-        # Snacks (primary)
-        ("pringles_cheese",          "Pringles_Cheese_Flavor_Potato_Chips.usdz"),
-        ("pringles_bbq",             "Pringles_Charcoal_BBQ_Flavor_Large.usdz"),
-        ("pringles_pizza",           "Pringles_Pizza_Flavor_Large.usdz"),
-        ("pringles_lobster",         "Pringles_Spicy_Stir-Fried_Garlic_Lobster_Flavor_Potato_Chips.usdz"),
-        ("cheetos_double_cheese",    "Cheetos_Double_Cheese_Flavor_Corn_Stick.usdz"),
-        ("guai_guai_coconut",        "Guai_Guai_Coconut_Flavor_Large.usdz"),
-        # Noodles
-        ("uni_minced_meat_noodle",   "Uni_Noodles_Minced_Meat_Flavor_Bowl.usdz"),
-        ("uni_braised_beef_noodle",  "Uni_Noodles_Green_Onion_Braised_Beef_Flavor_Bowl.usdz"),
-        ("manhan_beef_noodles",      "A_ManHan_Green_Onion_Braised_Beef_Noodles.usdz"),
-        ("grab_beef_veg_noodle",     "Grab_Cup_Noodles_Beef_and_Vegetable_Flavor.usdz"),
-        ("grab_pork_spinach_noodle", "Grab_Cup_Noodles_Minced_Pork_and_Spinach_Flavor.usdz"),
-        ("ramen_do_miso",            "Ramen_Do_Japanese_Miso_Flavor.usdz"),
-        ("ramen_do_tonkatsu",        "Ramen_Do_Japanese_Tonkatsu_Flavor.usdz"),
-        ("ahq_red_pepper_noodle",    "A_Ah_Q_Cup_Noodles_Red_Pepper_Beef_Flavor.usdz"),
-        ("ahq_seafood_noodle",       "Ah_Q_Cup_Noodles_Fresh_Seafood_Flavor.usdz"),
-        ("double_bang_satay_noodle", "Double_Bang_Satay_Hotpot_Soup_Noodles.usdz"),
-        ("weili_soybean_noodle",     "A_Wei_Li_Fried_Soybean_Paste_Noodles_Bowl.usdz"),
-        ("yidu_beef_noodle",         "Yidu_Zan_Aged_Jar_Beef_Noodles.usdz"),
-        # Food
-        ("royal_deli_braised_egg",   "Royal_Deli_Shian_Farm_Fragrant_Braised_Egg_White_Diced.usdz"),
-        ("taiwanese_braised_veg",    "Taiwanese_Braised_Dish_Seasonal_Vegetables.usdz"),
-        ("manhan_garlic_sausages",   "ManHan_Mini_Sausages_Garlic_Flavor.usdz"),
-        # Props (primary)
-        ("recycle_bin",              "recycle-bin.usdz"),
-        ("shelf",                    "shelf.usdz"),
-        ("crate",                    "crate.usdz"),
-    ]},
-    **{k: f"{_USD_ASSETS}/{f}" for k, f in [
-        # Snacks (USD-Assets)
-        ("lays_bags",                "Lays_Bags.usdz"),
-        ("lays_cheddar",             "Lays_Cheddar.usdz"),
-        ("lays_chile_limon",         "Lays_Chile_Limon.usdz"),
-        ("lays_classic",             "Lays_Classic.usdz"),
-        ("lays_dill_pickle",         "Lays_Dill_Pickle.usdz"),
-        ("lays_flaming_hot",         "Lays_Flaming_Hot.usdz"),
-        ("lays_sweet_bbq",           "Lays_Sweet_BBQ.usdz"),
-        ("doritos_blue_cool_ranch",  "Doritos_blue_cool_ranch.usdz"),
-        ("doritos_nacho",            "Doritos_Nacho.usdz"),
-        ("doritos_flaming_hot",      "Doritos_Flamin_Hot_Nacho.usdz"),
-        ("doritos_blazin_buffalo_ranch", "Doritos_Blazin_Buffalo_Ranch.usdz"),
-        ("doritos_bags",             "Doritos_bags.usdz"),
-        ("doritos_bbq",              "Doritos_bbq.usdz"),
-        ("doritos_nacho_cheese",     "Doritos_Nacho_Cheese.usdz"),
-        ("cheetos_flaming_hot",      "Cheetos_Flaming_Hot.usdz"),
-        ("cheetos_puffs",            "Cheetos_Puffs.usdz"),
-        ("cheetos_cheddar_jalapeno", "Cheetos_Cheddar_Jalapeno.usdz"),
-        ("calbee_chips",             "Calbee_Chips.usdz"),
-        ("calbee_hot_spicy_potato_chips", "Calbee_Hot__Spicy_Potato_Chips.usdz"),
-        ("calbee_potato_chips_pizza", "Calbee_Potato_Chips_Pizza.usdz"),
-
-        # Props (USD-Assets)
-        ("wine_bottles",             "Wine_bottles.usdz"),
-        ("liquor_bottles",           "Liquor_bottles.usdz"),
-    ]},
-}
-
-
-# ---------------------------------------------------------------------------
-# Inventory file — persists spawned prims across extension reloads/restarts.
-# Format: { "/World/prim_path": { "asset_key": "...", "asset_name": "...",
-#                                 "usd_path": "...", "position": [x,y,z] } }
-# ---------------------------------------------------------------------------
-INVENTORY_FILE   = _INVENTORY_FILE
-STAGE_PRIMS_FILE = _STAGE_PRIMS_FILE
-
-# Brand groups: brand prefix → list of asset keys with that prefix.
-# e.g. "pringles" → ["pringles_cheese","pringles_bbq","pringles_pizza","pringles_lobster"]
-# Enables "delete all pringles" to match every pringles variant.
-_BRAND_GROUPS: dict = {}
-for _k in ASSET_LIBRARY:
-    _parts = _k.split("_")
-    for _n in range(1, len(_parts)):
-        _prefix = "_".join(_parts[:_n])
-        _BRAND_GROUPS.setdefault(_prefix, []).append(_k)
-_BRAND_GROUPS = {k: v for k, v in _BRAND_GROUPS.items() if len(v) > 1}
-
-
-
-# ---------------------------------------------------------------------------
-# Persistent rotation corrections (saved/loaded from JSON)
-# ---------------------------------------------------------------------------
-# Per-asset spawn rotation corrections.
-# Some USDZ assets are authored with a non-standard "up" axis and appear
-# "fallen" when spawned.  These corrections are composed on top of any
-# world-rotation inherited from the replaced prim.
-#
-# Format: prim_name → (axis_vec3, angle_degrees)
-# The rotation is applied as: effective_rot = inherited_rot * correction_rot
-#
-# How to find the right correction:
-#   Inspect the spawned item's bbox.  If X-span >> Y-span the asset is
-#   authored X-up → rotate +90° around Z to stand it upright (X→Y).
-#   If Y-span >> Z-span but item looks tilted, try ±90° around X or Y.
-# Per-asset spawn rotation corrections.
-# Each entry is a LIST of (axis_vec3, angle_degrees) applied in order.
-# Corrections are composed on top of any world-rotation inherited from the replaced prim.
-#
-# How to find the right values:
-#   1. After a replace, select the spawned prim in the Kit viewport.
-#   2. Press R to activate the rotate gizmo.  Spin around Y to fix face direction.
-#   3. Read the resulting xformOp:orient quaternion in the Properties panel.
-#   4. Convert or just try ±90° / 180° around Y until it faces the shelf correctly.
-#
-# Correction 1 — stand up:  -90° around Z maps X-axis (long axis) → -Y (vertical).
-# Correction 2 — face fix:   rotate around Y to point the front face toward the aisle.
-#   Try 0, 90, -90, or 180 degrees.  Change only this value while iterating.
-
-# JSON file lives alongside this module so edits survive extension reloads.
-# Format: { "prim_name": { "euler_x": 0, "euler_y": 90, "euler_z": -90 } }
-# When a key exists here it takes priority over ASSET_SPAWN_ROTATION_CORRECTION.
-_ROTATION_CORRECTIONS_PATH = os.path.join(os.path.dirname(__file__), "rotation_corrections.json")
-
-
-def _load_rotation_corrections() -> dict:
-    """Load saved Euler rotation corrections from JSON, return empty dict on failure."""
-    try:
-        if os.path.exists(_ROTATION_CORRECTIONS_PATH):
-            with open(_ROTATION_CORRECTIONS_PATH, "r") as f:
-                data = json.load(f)
-            carb.log_info(f"[UsdSpawner] Loaded rotation_corrections.json ({len(data)} entries)")
-            return data
-    except Exception as exc:
-        carb.log_warn(f"[UsdSpawner] Could not load rotation_corrections.json: {exc}")
-    return {}
-
-
-def _save_rotation_corrections(corrections: dict) -> None:
-    """Persist rotation corrections dict to JSON file."""
-    try:
-        with open(_ROTATION_CORRECTIONS_PATH, "w") as f:
-            json.dump(corrections, f, indent=2)
-        carb.log_info(f"[UsdSpawner] Saved rotation_corrections.json ({len(corrections)} entries)")
-    except Exception as exc:
-        carb.log_warn(f"[UsdSpawner] Could not save rotation_corrections.json: {exc}")
-
-
-# ---------------------------------------------------------------------------
-# Persistent scale corrections (saved/loaded from JSON)
-# ---------------------------------------------------------------------------
-# Format: { "prim_name": { "scale_x": 1.0, "scale_y": 1.0, "scale_z": 1.0 } }
-# When a key exists here it is applied as a scale op on the outer Xform.
-_SCALE_CORRECTIONS_PATH = os.path.join(os.path.dirname(__file__), "scale_corrections.json")
-
-
-def _load_scale_corrections() -> dict:
-    """Load saved scale corrections from JSON, return empty dict on failure."""
-    try:
-        if os.path.exists(_SCALE_CORRECTIONS_PATH):
-            with open(_SCALE_CORRECTIONS_PATH, "r") as f:
-                data = json.load(f)
-            carb.log_info(f"[UsdSpawner] Loaded scale_corrections.json ({len(data)} entries)")
-            return data
-    except Exception as exc:
-        carb.log_warn(f"[UsdSpawner] Could not load scale_corrections.json: {exc}")
-    return {}
-
-
-def _save_scale_corrections(corrections: dict) -> None:
-    """Persist scale corrections dict to JSON file."""
-    try:
-        with open(_SCALE_CORRECTIONS_PATH, "w") as f:
-            json.dump(corrections, f, indent=2)
-        carb.log_info(f"[UsdSpawner] Saved scale_corrections.json ({len(corrections)} entries)")
-    except Exception as exc:
-        carb.log_warn(f"[UsdSpawner] Could not save scale_corrections.json: {exc}")
-
-
-# Reverse map: USD filename stem → asset key.
-# e.g. "NittoTea_Royal_Milktea" → "nittotea_milktea"
-# Used to scan stage for prims matching a given asset key.
-_STEM_TO_KEY: dict = {}
-_KEY_TO_STEM: dict = {}
-for _k, _fp in ASSET_LIBRARY.items():
-    _stem = os.path.splitext(os.path.basename(_fp))[0]
-    _STEM_TO_KEY[_stem] = _k
-    _STEM_TO_KEY[_stem.replace("-", "_")] = _k
-    _KEY_TO_STEM[_k] = _stem
-_STEM_TO_KEY_LOWER: dict[str, str] = {k.lower(): v for k, v in _STEM_TO_KEY.items()}
-
-
-def _custom_data(prim, key: str, default=""):
-    """prim customData lookup. GetCustomDataByKey takes only the key in this USD build (no default)."""
-    v = prim.GetCustomDataByKey(key)
-    return default if v is None else v
-
-
-def _resolve_prim_key(prim_name: str) -> str | None:
-    """Map a stage prim name (with optional numeric suffix) to an asset_key."""
-    base = re.sub(r"_\d+$", "", prim_name)
-
-    # First allow direct asset-key prim names used by spawned items, e.g.
-    # /World/pringles_bbq_10 -> pringles_bbq.
-    for candidate in (
-        prim_name,
-        base,
-        prim_name.replace("-", "_"),
-        base.replace("-", "_"),
-    ):
-        if candidate in ASSET_LIBRARY:
-            return candidate
-        lower_candidate = candidate.lower()
-        if lower_candidate in ASSET_LIBRARY:
-            return lower_candidate
-
-    return (
-        _STEM_TO_KEY.get(prim_name)
-        or _STEM_TO_KEY.get(base)
-        or _STEM_TO_KEY.get(prim_name.replace("-", "_"))
-        or _STEM_TO_KEY.get(base.replace("-", "_"))
-        or _STEM_TO_KEY_LOWER.get(prim_name.lower())
-        or _STEM_TO_KEY_LOWER.get(base.lower())
-        or _STEM_TO_KEY_LOWER.get(prim_name.replace("-", "_").lower())
-        or _STEM_TO_KEY_LOWER.get(base.replace("-", "_").lower())
-    )
-
-
-def _gap_cluster(
-    floors: list[tuple[str, float]], tolerance: float
-) -> list[list[tuple[str, float]]]:
-    """Gap-based clustering (ascending sort) — splits where consecutive gap > tolerance."""
-    floors = sorted(floors, key=lambda x: x[1])
-    clusters: list[list[tuple[str, float]]] = []
-    cur: list[tuple[str, float]] = [floors[0]]
-    for path, z in floors[1:]:
-        if z - cur[-1][1] <= tolerance:
-            cur.append((path, z))
-        else:
-            clusters.append(cur)
-            cur = [(path, z)]
-    clusters.append(cur)
-    return clusters
-
-
-class UsdSpawner:
+class UsdSpawner(RestockMixin):
     """Listens for spawnUsdRequest messages and spawns USD assets on the stage."""
 
     def __init__(self):
@@ -427,8 +76,9 @@ class UsdSpawner:
         self._spawn_counter: dict[str, int] = {}
         # Tracks prim paths created per asset key so we can delete them later.
         self._spawned_prims: dict[str, list] = {}
+        # rack_id -> (width_dir, depth_dir), cached by _restock_product so deletes can order items front -> back.
+        self._rack_dirs: dict[str, tuple] = {}
         # Persistent per-asset Euler rotation corrections (loaded from JSON).
-        # Keys override ASSET_SPAWN_ROTATION_CORRECTION for those assets.
         self._rotation_corrections: dict = _load_rotation_corrections()
         # Persistent per-asset scale corrections (loaded from JSON).
         self._scale_corrections: dict = _load_scale_corrections()
@@ -453,148 +103,24 @@ class UsdSpawner:
                 carb.events.type_from_string(evt), evt
             )
 
-        # Subscribe to spawn request
-        omni.kit.app.register_event_alias(
-            carb.events.type_from_string("spawnUsdRequest"),
-            "spawnUsdRequest",
-        )
-        self._subscriptions.append(
-            get_eventdispatcher().observe_event(
-                observer_name="UsdSpawner:spawnUsdRequest",
-                event_name="spawnUsdRequest",
-                on_event=self._on_spawn_request,
+        # Subscribe to the browser's requests (spawn, delete, replace, adjust panels, shelf rows, incidents)
+        for evt, handler in (
+            ("spawnUsdRequest", self._on_spawn_request),
+            ("deleteUsdRequest", self._on_delete_request),
+            ("replaceUsdRequest", self._on_replace_request),
+            ("replaceAllUsdRequest", self._on_replace_all_request),  # batch: source_paths + target asset
+            ("adjustAssetRotation", self._on_adjust_asset_rotation),
+            ("adjustAssetScale", self._on_adjust_asset_scale),
+            ("detectShelfRowsRequest", self._on_detect_shelf_rows),
+            ("replaceRowRequest", self._on_replace_row_request),  # chatbot: replace a specific global row
+            ("incidentSpawnRequest", self._on_incident_spawn_request),
+            ("incidentDeleteAllRequest", self._on_incident_delete_all_request),
+            ("incidentDeleteRequest", self._on_incident_delete_request),
+        ):
+            omni.kit.app.register_event_alias(carb.events.type_from_string(evt), evt)
+            self._subscriptions.append(
+                get_eventdispatcher().observe_event(observer_name=f"UsdSpawner:{evt}", event_name=evt, on_event=handler)
             )
-        )
-
-        # Subscribe to delete request
-        omni.kit.app.register_event_alias(
-            carb.events.type_from_string("deleteUsdRequest"),
-            "deleteUsdRequest",
-        )
-        self._subscriptions.append(
-            get_eventdispatcher().observe_event(
-                observer_name="UsdSpawner:deleteUsdRequest",
-                event_name="deleteUsdRequest",
-                on_event=self._on_delete_request,
-            )
-        )
-
-        # Subscribe to replace request (single)
-        omni.kit.app.register_event_alias(
-            carb.events.type_from_string("replaceUsdRequest"),
-            "replaceUsdRequest",
-        )
-        self._subscriptions.append(
-            get_eventdispatcher().observe_event(
-                observer_name="UsdSpawner:replaceUsdRequest",
-                event_name="replaceUsdRequest",
-                on_event=self._on_replace_request,
-            )
-        )
-
-        # Subscribe to replace-all request (batch: source_paths + target asset)
-        omni.kit.app.register_event_alias(
-            carb.events.type_from_string("replaceAllUsdRequest"),
-            "replaceAllUsdRequest",
-        )
-        self._subscriptions.append(
-            get_eventdispatcher().observe_event(
-                observer_name="UsdSpawner:replaceAllUsdRequest",
-                event_name="replaceAllUsdRequest",
-                on_event=self._on_replace_all_request,
-            )
-        )
-
-        # Subscribe to adjust-asset-rotation request (browser rotation panel)
-        omni.kit.app.register_event_alias(
-            carb.events.type_from_string("adjustAssetRotation"),
-            "adjustAssetRotation",
-        )
-        self._subscriptions.append(
-            get_eventdispatcher().observe_event(
-                observer_name="UsdSpawner:adjustAssetRotation",
-                event_name="adjustAssetRotation",
-                on_event=self._on_adjust_asset_rotation,
-            )
-        )
-
-        # Subscribe to adjust-asset-scale request (browser scale panel)
-        omni.kit.app.register_event_alias(
-            carb.events.type_from_string("adjustAssetScale"),
-            "adjustAssetScale",
-        )
-        self._subscriptions.append(
-            get_eventdispatcher().observe_event(
-                observer_name="UsdSpawner:adjustAssetScale",
-                event_name="adjustAssetScale",
-                on_event=self._on_adjust_asset_scale,
-            )
-        )
-
-        # Subscribe to shelf-row detection request (browser shelf rows panel)
-        omni.kit.app.register_event_alias(
-            carb.events.type_from_string("detectShelfRowsRequest"),
-            "detectShelfRowsRequest",
-        )
-        self._subscriptions.append(
-            get_eventdispatcher().observe_event(
-                observer_name="UsdSpawner:detectShelfRowsRequest",
-                event_name="detectShelfRowsRequest",
-                on_event=self._on_detect_shelf_rows,
-            )
-        )
-
-        # Subscribe to replace-row request (chatbot: replace a specific global row)
-        omni.kit.app.register_event_alias(
-            carb.events.type_from_string("replaceRowRequest"),
-            "replaceRowRequest",
-        )
-        self._subscriptions.append(
-            get_eventdispatcher().observe_event(
-                observer_name="UsdSpawner:replaceRowRequest",
-                event_name="replaceRowRequest",
-                on_event=self._on_replace_row_request,
-            )
-        )
-
-        # Subscribe to incident spawn request (random ground-level placement)
-        omni.kit.app.register_event_alias(
-            carb.events.type_from_string("incidentSpawnRequest"),
-            "incidentSpawnRequest",
-        )
-        self._subscriptions.append(
-            get_eventdispatcher().observe_event(
-                observer_name="UsdSpawner:incidentSpawnRequest",
-                event_name="incidentSpawnRequest",
-                on_event=self._on_incident_spawn_request,
-            )
-        )
-
-        # Subscribe to incident delete-all request
-        omni.kit.app.register_event_alias(
-            carb.events.type_from_string("incidentDeleteAllRequest"),
-            "incidentDeleteAllRequest",
-        )
-        self._subscriptions.append(
-            get_eventdispatcher().observe_event(
-                observer_name="UsdSpawner:incidentDeleteAllRequest",
-                event_name="incidentDeleteAllRequest",
-                on_event=self._on_incident_delete_all_request,
-            )
-        )
-
-        # Subscribe to incident delete request
-        omni.kit.app.register_event_alias(
-            carb.events.type_from_string("incidentDeleteRequest"),
-            "incidentDeleteRequest",
-        )
-        self._subscriptions.append(
-            get_eventdispatcher().observe_event(
-                observer_name="UsdSpawner:incidentDeleteRequest",
-                event_name="incidentDeleteRequest",
-                on_event=self._on_incident_delete_request,
-            )
-        )
 
         # Deferred stage scan — populate stage_prims.json once the stage loads
         self._scan_pending = True
@@ -706,11 +232,7 @@ class UsdSpawner:
 
                 try:
                     xform_api = UsdGeom.Xformable(prim)
-                    translate_op = next(
-                        (op for op in xform_api.GetOrderedXformOps()
-                         if op.GetOpType() == UsdGeom.XformOp.TypeTranslate),
-                        None,
-                    )
+                    translate_op = _translate_op(xform_api)
                     if translate_op:
                         val = translate_op.Get(Usd.TimeCode.Default())
                         position = [round(val[0], 3), round(val[1], 3), round(val[2], 3)]
@@ -776,8 +298,8 @@ class UsdSpawner:
             _scan_prim(child, 1)
 
         try:
-            os.makedirs(os.path.dirname(STAGE_PRIMS_FILE), exist_ok=True)
-            with open(STAGE_PRIMS_FILE, "w") as f:
+            os.makedirs(os.path.dirname(_STAGE_PRIMS_FILE), exist_ok=True)
+            with open(_STAGE_PRIMS_FILE, "w") as f:
                 json.dump(inventory, f, indent=2)
             known = sum(1 for v in inventory.values() if v.get("asset_key"))
             total_units = sum(v.get("unit_count", 1) for v in inventory.values() if v.get("asset_key"))
@@ -817,11 +339,7 @@ class UsdSpawner:
             if stage:
                 floor_prim = stage.GetPrimAtPath("/World/Floor")
                 if floor_prim:
-                    ops = UsdGeom.Xformable(floor_prim).GetOrderedXformOps()
-                    translate_op = next(
-                        (op for op in ops if op.GetOpType() == UsdGeom.XformOp.TypeTranslate),
-                        None,
-                    )
+                    translate_op = _translate_op(UsdGeom.Xformable(floor_prim))
                     if translate_op:
                         val = translate_op.Get()
                         return float(val[2]) if up_axis == "Z" else float(val[1])
@@ -953,11 +471,7 @@ class UsdSpawner:
             xform.GetPrim().SetCustomDataByKey("shelf_row", shelf_row)
 
         # Safely get or add the translate op (avoids duplicate-op crash on reload)
-        translate_op = next(
-            (op for op in xform.GetOrderedXformOps()
-             if op.GetOpType() == UsdGeom.XformOp.TypeTranslate),
-            None
-        )
+        translate_op = _translate_op(xform)
         if translate_op is None:
             translate_op = xform.AddTranslateOp()
         translate_op.Set(position)
@@ -966,7 +480,7 @@ class UsdSpawner:
         # Some assets are authored with a non-standard up-axis and need a fixed
         # correction so they appear upright when spawned.
         #
-        # Priority: JSON file (self._rotation_corrections) > ASSET_SPAWN_ROTATION_CORRECTION
+        # Source: JSON file (self._rotation_corrections)
         effective_rotation = rotation  # may be None
 
         if asset_key in self._rotation_corrections:
@@ -992,7 +506,6 @@ class UsdSpawner:
                 q = Gf.Quatd(quat_raw.GetReal(), Gf.Vec3d(quat_raw.GetImaginary()))
                 orient_op = xform.AddOrientOp(UsdGeom.XformOp.PrecisionDouble)
                 orient_op.Set(q)
-                #carb.log_warn(f"[UsdSpawner] Spawn: applied rotation quaternion {q} to '{prim_path}'")
             except Exception as rot_err:
                 carb.log_warn(f"[UsdSpawner] Spawn: could not apply rotation: {rot_err}")
 
@@ -1106,73 +619,18 @@ class UsdSpawner:
             self._spawned_prims.setdefault(asset_key, []).append(prim_path)
             self._inventory_add(prim_path, asset_key, usd_path, position, rack_id=rack_id, shelf_row=shelf_row)
 
-        # ── Debug: report what actually landed on stage ──────────────────
+        # Warn when the reference resolved to nothing (the file may not be accessible)
         try:
-            outer = stage.GetPrimAtPath(prim_path)
-            ref   = ref_xform.GetPrim()
-
-            is_instance = ref.IsInstance()
-
-            # 1. Fetch children based on whether it is an instance or a normal prim
-            if is_instance:
-                # Instances hide their children to save memory. We must query the Prototype (master blueprint).
-                prototype = ref.GetPrototype()
-                ref_children = list(prototype.GetChildren()) if prototype else []
-                instance_msg = f" (Instance, querying prototype: {prototype.GetPath() if prototype else 'None'})"
+            ref = ref_xform.GetPrim()
+            if ref.IsInstance():  # instances hide their children: look at the prototype
+                proto = ref.GetPrototype()
+                ref_children = list(proto.GetChildren()) if proto else []
             else:
-                # Standard prim, we can get children directly.
                 ref_children = list(ref.GetChildren())
-                instance_msg = ""
-
-            # 2. Log the status of the outer prim
-            #carb.log_warn(
-            #    f"[UsdSpawner][DEBUG] outer  valid={outer.IsValid()}  "
-            #    f"active={outer.IsActive()}  type='{outer.GetTypeName()}'"
-            #)
-
-            # 3. Log the status of the reference (now includes instance_msg!)
-            #carb.log_warn(
-            #    f"[UsdSpawner][DEBUG] ref    valid={ref.IsValid()}  "
-            #    f"active={ref.IsActive()}  type='{ref.GetTypeName()}'  "
-            #    f"children={len(ref_children)}{instance_msg}"
-            #)
-
-            # 4. Error handling if children are still missing
             if not ref_children:
-                carb.log_error(
-                    f"[UsdSpawner][DEBUG] Reference has NO children — "
-                    f"the file may not be accessible at: {usd_path}"
-                )
-            else:
-                for c in ref_children[:5]:
-                    #carb.log_warn(f"[UsdSpawner][DEBUG]   child: {c.GetPath()}  type={c.GetTypeName()}")
-                    pass
-
-            # 5. Check visibility
-            imageable = UsdGeom.Imageable(outer)
-            vis = imageable.ComputeVisibility(Usd.TimeCode.Default())
-            #carb.log_warn(f"[UsdSpawner][DEBUG] visibility='{vis}'")
-
-            # 6. Check world bounds (may be empty if geometry hasn't cooked yet)
-            try:
-                from pxr import UsdGeom as _UG
-                bbox_cache = _UG.BBoxCache(
-                    Usd.TimeCode.Default(),
-                    includedPurposes=[_UG.Tokens.default_],
-                    useExtentsHint=False,
-                )
-                bbox = bbox_cache.ComputeWorldBound(outer)
-                rng  = bbox.GetRange()
-                #carb.log_warn(
-                #    f"[UsdSpawner][DEBUG] bbox min={rng.GetMin()}  max={rng.GetMax()}  "
-                #    f"empty={rng.IsEmpty()}"
-                #)
-            except Exception as bbox_err:
-                carb.log_warn(f"[UsdSpawner][DEBUG] bbox error: {bbox_err}")
-
+                carb.log_error(f"[UsdSpawner] Reference has NO children — the file may not be accessible at: {usd_path}")
         except Exception as dbg_err:
-            carb.log_error(f"[UsdSpawner][DEBUG] debug block failed: {dbg_err}")
-        # ─────────────────────────────────────────────────────────────────
+            carb.log_error(f"[UsdSpawner] reference check failed: {dbg_err}")
 
         return prim_path
 
@@ -1186,398 +644,9 @@ class UsdSpawner:
         get_eventdispatcher().dispatch_event("replaceUsdResponse", payload=payload)
 
 
-    # ------------------------------------------------------------------
-    # Simulation Product Restocking
-    # ------------------------------------------------------------------
-    def _restock_product(self, rack_info: dict, asset_key: str, quantity_ordered: int, skip_inventory_update: bool = False) -> tuple[bool, int]:
-        """
-        Restocks a specific product across available store shelves using planogram data.
-        Calculates theoretical spatial slots using direction vectors to support arbitrary rack rotations,
-        faces existing valid stock forward, and spawns new stock in remaining slots.
-
-        Args:
-            rack_info (dict): All required information about the rack (dimensions & planogram) for restocking
-            asset_key (str): Unique identifier for the product asset.
-            quantity_ordered (int): Total quantity of the product to restock across all shelves.
-            skip_inventory_update (bool) is only used for the initial store population since whole stage will be
-        scanned and sent to inventory anyway
-
-        Returns:
-            bool: True if restocking process executed successfully, False otherwise.
-        """
-        # 1. Retrieve rack and planogram data
-        if not rack_info or not asset_key or not quantity_ordered:
-            carb.log_error("[UsdSpawner] Required params missing")
-            return False, 0
-
-        rack_id = rack_info.get("rack_id")
-        shelf_width = rack_info.get("shelf_width")
-        shelf_depth = rack_info.get("shelf_depth")
-        available_shelf_height = rack_info.get("available_shelf_height")
-        shelves = rack_info.get("shelves")
-        anchor = rack_info.get("anchor") # Expected format: "(X, Y, Z)"
-        if not shelf_width or not shelf_depth or not shelves or not anchor or len(anchor) != 3 or not available_shelf_height:
-            carb.log_error(f"[UsdSpawner] Missing required params for rack {rack_id}")
-            return False, 0
-
-
-        # Cast the rack anchor to float
-        anchor = [float(anchor[0]), float(anchor[1]), float(anchor[2])]
-
-        carb.log_warn("[UsdSpawner] ====================================================================================")
-        carb.log_warn(f"[UsdSpawner] Start Restocking {asset_key} on Rack {rack_id} with quantity {quantity_ordered}")
-        #carb.log_warn("[UsdSpawner] ====================================================================================")
-        #carb.log_warn("[UsdSpawner] Restock Step 1 Complete")
-        # 2. Extract normalized direction vectors for procedural spatial calculations
-        width_dir = rack_info.get("shelf_width_direction", [1.0, 0.0, 0.0])
-        width_dir = [float(width_dir[0]), float(width_dir[1]), float(width_dir[2])]
-        depth_dir = rack_info.get("shelf_depth_direction", [0.0, 1.0, 0.0])
-        depth_dir = [float(depth_dir[0]), float(depth_dir[1]), float(depth_dir[2])]
-        remaining_to_spawn = quantity_ordered
-        total_spawned = 0
-        #carb.log_warn(f"[UsdSpawner] Width dir: {width_dir}  Depth dir: {depth_dir}")
-        relocated_or_spawned_prims = []
-        # 3. Process each shelf containing the target product
-        for shelf in shelves:
-            if remaining_to_spawn <= 0:
-                break  # Order fulfilled, halt processing further shelves
-
-            sequence = shelf.get("layout_sequence")
-            shelf_height = shelf.get("elevation")
-            if not sequence or not shelf_height:
-                carb.log_error(f"[UsdSpawner] Planogram missing required params for rack {rack_id} and shelf {shelf}")
-                return False, 0
-
-            # Subtract
-            shelf_height_offset = shelf_height - anchor[2]
-            # Bypassing shelves that do not contain the target asset in the layout
-            if not any(item.get("asset_key") == asset_key for item in sequence):
-                continue
-
-            shelf_row = shelf.get("shelf_row")
-            #carb.log_warn("[UsdSpawner] ----------------------------------------------------------------------")
-            #carb.log_warn(f"[UsdSpawner] Checking Shelf Row {shelf_row}")
-            # 4. Calculate Dynamic Margins (Even spacing of separate products across the shelf)
-            item_margin = 0.02  # Keep intra-product gap small and fixed (e.g., gap between two Pringles cans)
-
-            # PASS 1: Calculate total physical width of ALL products on this shelf
-            total_raw_width = 0.0
-            for item in sequence:
-                i_key = item.get("asset_key")
-                f_count = item.get("facing_count", 1)
-                i_w = self._get_usd_item_width(i_key) # Need width of this specific item
-
-                # Raw width = (Width * Facings) + the tiny gaps between the facings
-                total_raw_width += (i_w * f_count) + (item_margin * (f_count - 1))
-            #carb.log_warn(f"[UsdSpawner] Step 4: Restock Step 4 Pass 1 Complete. Total raw width: {total_raw_width}")
-            # Distribute remaining shelf space evenly between distinct product groups
-            # We divide by (len(sequence) - 1) to have no padding on the left and right side
-            available_empty_space = max(0.0, shelf_width - total_raw_width)
-            dynamic_margin = available_empty_space / (len(sequence) - 1) if sequence else 0.0
-            #carb.log_warn(f"[UsdSpawner] Step 4: Available space: {available_empty_space}, Dynamic Margin: {dynamic_margin}")
-
-            if available_empty_space <= 0.0:
-                carb.log_error(f"[UsdSpawner] Products require more space than available => Restocking not possible in shelf row {shelf_row}")
-                continue
-
-            # PASS 2: Find the specific target zone utilizing the new dynamic margin
-            current_width_offset = 0.0 # Start at the very left
-            target_zone_start_offset = 0.0
-            target_facing_count = 0
-            target_zone_width = 0.0
-
-            item_w, item_d, item_h = self._get_usd_item_dimensions(asset_key)
-
-            #carb.log_warn("[UsdSpawner] Step 4: Checking Planogram item dimensions")
-            for item in sequence:
-                item_key = item.get("asset_key")
-                facing_count = item.get("facing_count", 1)
-
-                # Width of this specific product group
-                group_width = (self._get_usd_item_width(item_key) * facing_count) + (item_margin * (facing_count - 1))
-                #carb.log_warn(f"[UsdSpawner] Step 4: item: {item_key}, group_width: {group_width}")
-                if item_key == asset_key:
-                    target_zone_start_offset = current_width_offset
-                    target_facing_count = facing_count
-                    target_zone_width = group_width
-                    break
-
-                # Advance the offset: Add the group width PLUS the dynamic margin between distinct products
-                current_width_offset += group_width + dynamic_margin
-            #carb.log_warn("[UsdSpawner] Restock Step 4 all Complete")
-            # 5. Clear Foreign Objects (Oriented Spatial Sweep)
-            # Calculate the geometric center of the target zone for the overlap query
-            center_x = anchor[0] + (width_dir[0] * (target_zone_start_offset + (target_zone_width / 2.0))) + (depth_dir[0] * (shelf_depth / 2.0))
-            center_y = anchor[1] + (width_dir[1] * (target_zone_start_offset + (target_zone_width / 2.0))) + (depth_dir[1] * (shelf_depth / 2.0))
-            center_z = min(anchor[2] + shelf_height_offset + (item_h / 2.0), anchor[2] + shelf_height_offset + (available_shelf_height / 2))
-
-            zone_center = [center_x, center_y, center_z]
-            half_extents = [target_zone_width / 2.0, shelf_depth / 2.0, item_h / 2.0]
-            #carb.log_warn("[UsdSpawner] Step 5: Item Bounding Box:")
-            #carb.log_warn(f"zone_center: {zone_center}")
-            #carb.log_warn(f"half_extents: {half_extents}")
-            # Query PhysX for prims within the oriented bounding box
-            prims_in_zone = self._get_prims_in_obb(center=zone_center, half_extents=half_extents, w_dir=width_dir, d_dir=depth_dir)
-            #carb.log_warn(f"[UsdSpawner] Step 5: Prims in zone for {asset_key}: {str(prims_in_zone)}")
-            valid_existing_prims = []
-            for prim in prims_in_zone:
-                # Bypass structural fixtures (shelves, racks) to prevent deleting store geometry
-                if self._is_structural_mesh(prim):
-                    continue
-
-                # Bypass in this iteration spawned or relocated prims
-                if prim in relocated_or_spawned_prims:
-                    continue
-
-
-                if self._get_prim_asset_key(prim) == asset_key:
-                    valid_existing_prims.append(prim)
-                else:
-                    # Isolate physics-disrupting foreign objects
-                    #carb.log_warn(f"[UsdSpawner] Step 5: Delete foreign prim: {prim}")
-                    prim_path = str(prim.GetPath())
-                    self._on_delete_request({"prim_path": prim_path})
-
-            #carb.log_warn("[UsdSpawner] Restock Step 5 Complete")
-            # 6. Generate the Theoretical Grid Pool
-            max_depth_capacity = int(shelf_depth // (item_d + item_margin))
-            #carb.log_warn(f"[UsdSpawner] Step 6: Max Depth Capacity: {max_depth_capacity}, Facing coung: {target_facing_count}")
-            grid_slots = []
-
-            for row in range(max_depth_capacity):
-                for col in range(target_facing_count):
-                    # Compute localized scalar offsets relative to the anchor
-                    w_scalar = target_zone_start_offset + (col * (item_w + item_margin)) + (item_w / 2.0)
-                    d_scalar = (row * (item_d + item_margin)) + (item_d / 2.0)
-
-                    # Transform scalars into world-space coordinates using direction vectors
-                    slot_x = anchor[0] + (width_dir[0] * w_scalar) + (depth_dir[0] * d_scalar)
-                    slot_y = anchor[1] + (width_dir[1] * w_scalar) + (depth_dir[1] * d_scalar)
-                    slot_z = anchor[2] + shelf_height_offset
-
-                    grid_slots.append({
-                        "pos": (slot_x, slot_y, slot_z),
-                        "row_index": row
-                    })
-
-            # Sort grid slots (lowest row_index represents the back of the shelf)
-            grid_slots.sort(key=lambda slot: slot["row_index"], reverse=True)
-            #carb.log_warn(f"[UsdSpawner] Step 6: {len(grid_slots)} Grid slots available: {grid_slots}")
-            #carb.log_warn("[UsdSpawner] Restock Step 6 Complete")
-
-            # 7. Facing: Align valid existing stock to the frontmost available slots
-            for prim in valid_existing_prims:
-                if grid_slots:
-                    front_slot = grid_slots.pop(0)
-                    #carb.log_warn(f"[UsdSpawner] Step 7: move {prim} to {front_slot['pos']}")
-                    self._translate_prim(prim, front_slot["pos"])
-                    self._rotate_prim_to_face_shelf_front(prim, depth_dir)
-                    relocated_or_spawned_prims.append(prim)
-                else:
-                    # Zone over-capacity; discard excess manual stock to maintain grid integrity
-                    prim_path = str(prim.GetPath())
-                    #carb.log_error(f"[UsdSpawner] Step 7: delete excessive {prim} ")
-                    self._on_delete_request({"prim_path": prim_path})
-            #carb.log_warn("[UsdSpawner] Restock Step 7 Complete")
-
-            # 8. Restocking: Populate remaining grid slots up to the ordered quantity
-            quantity_to_spawn_on_shelf = min(remaining_to_spawn, len(grid_slots))
-
-            for _ in range(quantity_to_spawn_on_shelf):
-                empty_slot = grid_slots.pop(0)
-                pos = empty_slot["pos"]
-                spawn_pos = Gf.Vec3d(pos[0], pos[1], pos[2])
-
-                # Retrieve the USD path from your library
-                usd_path = ASSET_LIBRARY.get(asset_key)
-
-                # Use your existing spawn function directly
-                #carb.log_warn(f"[UsdSpawner] Step 8: spawn {asset_key} to {spawn_pos}")
-                new_prim_path = self._spawn_usd(usd_path, asset_key, spawn_pos, rack_id=rack_id, shelf_row=shelf_row, skip_inventory_update=skip_inventory_update)
-                stage = omni.usd.get_context().get_stage()
-                new_prim = stage.GetPrimAtPath(new_prim_path)
-                self._rotate_prim_to_face_shelf_front(new_prim, depth_dir)
-                relocated_or_spawned_prims.append(new_prim)
-
-            # Update loop invariants
-            remaining_to_spawn -= quantity_to_spawn_on_shelf
-            total_spawned += quantity_to_spawn_on_shelf
-        carb.log_warn(f"[UsdSpawner] Restock Complete: Ordered: {quantity_ordered}; Restocked: {total_spawned}")
-        carb.log_warn("[UsdSpawner] ====================================================================================")
-
-
-        # 9. Final execution report
-        return True, total_spawned
-
-
-    # ------------------------------------------------------------------
-    # Simulation Restocking Helpers
-    # ------------------------------------------------------------------
-
-    def _get_usd_item_dimensions(self, asset_key: str) -> tuple[float, float, float]: # width, depth, height
-        """
-        Calculates the physical (Width, Depth, Height) dimensions of an asset
-        by reading its source USDZ file directly into memory.
-
-        This prevents bounding box corruption from world-space rotations on the live stage
-        and perfectly handles the 'sold out' scenario where no items exist to measure.
-
-        Assumes all assets are natively authored facing the positive X-axis (+X).
-        Therefore:
-          - Native Y-axis extent = Physical Left/Right Width
-          - Native X-axis extent = Physical Front/Back Depth
-          - Native Z-axis extent = Physical Height
-        """
-        usd_path = ASSET_LIBRARY.get(asset_key)
-
-        if usd_path:
-            try:
-                # Open the asset in memory (USD caches this automatically, making it highly efficient)
-                asset_stage = Usd.Stage.Open(usd_path)
-                if asset_stage:
-                    # Target the default prim, or the root if the default prim isn't specified
-                    measure_prim = asset_stage.GetDefaultPrim() or asset_stage.GetPseudoRoot()
-
-                    bbox_cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
-                    bbox = bbox_cache.ComputeWorldBound(measure_prim)
-                    rng = bbox.GetRange()
-
-                    if not rng.IsEmpty():
-                        raw_size = rng.GetSize()
-
-                        # Apply any custom user scale corrections saved in the UI
-                        sc = self._scale_corrections.get(asset_key, {})
-                        sx = float(sc.get("scale_x", 1.0))
-                        sy = float(sc.get("scale_y", 1.0))
-                        sz = float(sc.get("scale_z", 1.0))
-
-                        # Calculate final scaled extents
-                        scaled_x = abs(raw_size[0]) * sx
-                        scaled_y = abs(raw_size[1]) * sy
-                        scaled_z = abs(raw_size[2]) * sz
-                        #carb.log_warn(f"[UsdSpawner] USD Path: {usd_path}, raw_size: {raw_size}")
-                        #carb.log_warn(f"[UsdSpawner] Dimensions for {asset_key}: width: {scaled_y}, depth: {scaled_x}, height: {scaled_z}")
-                        # Map native axes to contextual dimensions: (Width(Y), Depth(X), Height(Z))
-                        return (scaled_y, scaled_x, scaled_z)
-
-            except Exception as e:
-                carb.log_warn(f"[UsdSpawner] Failed to measure source file for {asset_key}: {e}")
-
-        # Fallback dimensions in cm if asset is completely unresolvable
-        carb.log_warn(f"[UsdSpawner] Using default fallback dimensions for {asset_key}")
-        return (10.0, 10.0, 20.0)
-
-    def _get_usd_item_width(self, asset_key: str) -> float:
-        """Convenience wrapper to extract only the physical left-to-right width of an asset."""
-        return self._get_usd_item_dimensions(asset_key)[0]
-
-    def _get_prims_in_obb(self, center: list[float], half_extents: list[float], w_dir: list[float], d_dir: list[float]) -> list[Usd.Prim]:
-        """
-        Performs a spatial overlap query using an Oriented Bounding Box (OBB).
-        Uses mathematical vector projection against world-space coordinates,
-        guaranteeing detection even for decorative assets lacking collision meshes.
-        """
-        stage = omni.usd.get_context().get_stage()
-        world = stage.GetPrimAtPath("/World")
-        if not world:
-            return []
-
-        u = Gf.Vec3d(*w_dir).GetNormalized()
-        v = Gf.Vec3d(*d_dir).GetNormalized()
-        w = Gf.Cross(u, v).GetNormalized()
-
-        c = Gf.Vec3d(*center)
-        eu, ev, ew = half_extents
-
-        found_prims = []
-
-        # Initialize a BBoxCache to calculate the geometric bounds of the prims
-        bbox_cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
-
-        def _scan(prim, depth):
-            if depth > 4:
-                return
-
-            try:
-                # 1. Compute the world-space bounding box of the prim's geometry
-                world_bound = bbox_cache.ComputeWorldBound(prim)
-                aligned_range = world_bound.ComputeAlignedRange()
-
-                if not aligned_range.IsEmpty():
-                    min_pt = aligned_range.GetMin()
-                    max_pt = aligned_range.GetMax()
-
-                    # 2. Extract the 8 corners of the bounding box
-                    corners = [
-                        Gf.Vec3d(x, y, z)
-                        for x in (min_pt[0], max_pt[0])
-                        for y in (min_pt[1], max_pt[1])
-                        for z in (min_pt[2], max_pt[2])
-                    ]
-
-                    # Add the center point in case the OBB is entirely inside a massive prim
-                    corners.append((min_pt + max_pt) / 2.0)
-
-                    # 3. Check if ANY corner (or the center) falls inside the OBB
-                    for pt in corners:
-                        d = pt - c
-                        if (abs(Gf.Dot(d, u)) <= eu) and (abs(Gf.Dot(d, v)) <= ev) and (abs(Gf.Dot(d, w)) <= ew):
-                            found_prims.append(prim)
-                            return # Stop recursing; root object overlaps
-            except Exception:
-                pass
-
-            for child in prim.GetChildren():
-                _scan(child, depth + 1)
-
-        for child in world.GetChildren():
-            _scan(child, 1)
-
-        return found_prims
-
-    def _is_structural_mesh(self, prim: Usd.Prim) -> bool:
-        """
-        Safety filter to prevent the restocking logic from accidentally
-        deleting store fixtures. Ignores all assets inside the environment folder.
-        """
-        path = str(prim.GetPath())
-
-        # Explicitly ignore the architecture/store folder
-        if path.startswith("/World/_dstore"):
-            return True
-
-        # Explicitly ignore all prototype prims
-        if path.startswith("/World/Prototypes"):
-            return True
-
-        # Fallback keyword safety checks for loose prims
-        name = prim.GetName().lower()
-        key = self._get_prim_asset_key(prim)
-        structural_keywords = ["shelf", "rack", "floor", "wall", "ceiling", "prototype"]
-
-        if any(keyword in name for keyword in structural_keywords):
-            return True
-        if key and any(keyword in key for keyword in structural_keywords):
-            return True
-
-        return False
-
     def _get_prim_asset_key(self, prim: Usd.Prim) -> str:
         """Wrapper around the global resolve function to extract an asset key."""
         return _resolve_prim_key(prim.GetName()) or ""
-
-    def _remove_foreign_prim(self, prim: Usd.Prim) -> None:
-        """
-        Permanently removes a specific foreign object from the physical stage.
-        We cannot use _delete_usd here, as that deletes the "last spawned"
-        item, whereas we need to delete THIS specific physical intrusion.
-        """
-        stage = omni.usd.get_context().get_stage()
-        path = str(prim.GetPath())
-
-        if stage.RemovePrim(path):
-            self._inventory_remove([path])
-            carb.log_info(f"[UsdSpawner] Cleared foreign object during restock: {path}")
 
     def _translate_prim(self, prim: Usd.Prim, pos: tuple[float, float, float]) -> None:
         """
@@ -1585,7 +654,7 @@ class UsdSpawner:
         and safely syncs the new coordinates to the persistent JSON inventory.
         """
         xform = UsdGeom.Xformable(prim)
-        translate_op = next((op for op in xform.GetOrderedXformOps() if op.GetOpType() == UsdGeom.XformOp.TypeTranslate), None)
+        translate_op = _translate_op(xform)
 
         if translate_op is None:
             translate_op = xform.AddTranslateOp()
@@ -1600,37 +669,6 @@ class UsdSpawner:
             inv[prim_path]["position"] = [round(pos[0], 3), round(pos[1], 3), round(pos[2], 3)]
             self._save_inventory(inv)
 
-
-    def _rotate_prim_to_face_shelf_front(self, prim: Usd.Prim, d_dir: list[float]) -> None:
-        """
-        Forces a prim to face perfectly outward from the shelf.
-        Assumes the asset is natively modeled facing the +X axis. Calculates
-        the absolute Z-yaw required to align +X with the shelf's front normal.
-
-        Args:
-            prim: The USD prim to rotate.
-            d_dir: The depth vector of the shelf (pointing from back to front).
-        """
-        xform = UsdGeom.Xformable(prim)
-
-        # Find the existing RotateXYZ operation, or add one if it doesn't exist
-        rotate_op = next((op for op in xform.GetOrderedXformOps()
-                        if op.GetOpType() == UsdGeom.XformOp.TypeRotateXYZ), None)
-
-        if rotate_op is None:
-            rotate_op = xform.AddRotateXYZOp()
-
-        # The shelf "front" normal is the depth direction
-        target_front_x = d_dir[0]
-        target_front_y = d_dir[1]
-
-        # Calculate yaw angle from +X [1, 0, 0] to the target vector using atan2
-        import math
-        yaw_rad = math.atan2(target_front_y, target_front_x)
-        yaw_deg = math.degrees(yaw_rad)
-
-        # Apply absolute mathematical orientation purely around the Z (Up) axis
-        rotate_op.Set(Gf.Vec3f(0.0, 0.0, yaw_deg))
 
     # ------------------------------------------------------------------
     # Warehouse crate flow (loading dock -> section shelves -> robot -> store shelves)
@@ -1668,11 +706,9 @@ class UsdSpawner:
         occupied = set()
         for c in self._crate_prims(location):
             try:
-                xf = UsdGeom.Xformable(c)
-                op = next((o for o in xf.GetOrderedXformOps() if o.GetOpType() == UsdGeom.XformOp.TypeTranslate), None)
+                op = _translate_op(UsdGeom.Xformable(c))
                 if op:
-                    v = op.Get(Usd.TimeCode.Default())
-                    occupied.add((round(v[0], 3), round(v[1], 3), round(v[2], 3)))
+                    occupied.add(_round_slot_position(op.Get(Usd.TimeCode.Default())))
             except Exception:
                 pass
         return occupied
@@ -1681,7 +717,7 @@ class UsdSpawner:
         """First free slot of a location, or None when that area is full."""
         occupied = self._occupied_positions(location)
         for s in WAREHOUSE_CRATE_SLOTS.get(location, []):
-            if (round(s[0], 3), round(s[1], 3), round(s[2], 3)) not in occupied:
+            if _round_slot_position(s) not in occupied:
                 return s
         return None
 
@@ -1721,7 +757,7 @@ class UsdSpawner:
         prim.SetCustomDataByKey("location", location)
         prim.SetCustomDataByKey("crate", "true")
         xform = UsdGeom.Xformable(prim)
-        op = next((o for o in xform.GetOrderedXformOps() if o.GetOpType() == UsdGeom.XformOp.TypeTranslate), None)
+        op = _translate_op(xform)
         if op is None:
             op = xform.AddTranslateOp()
         op.Set(Gf.Vec3d(pos[0], pos[1], pos[2]))
@@ -1769,8 +805,7 @@ class UsdSpawner:
                        if abs(s[0] - cargo["pos"][0]) < 0.01 and abs(s[1] - cargo["pos"][1]) < 0.01)
         if col and slots:
             for (z, c), z_slot in zip(sorted(col), slots):
-                op = next((o for o in UsdGeom.Xformable(c).GetOrderedXformOps()
-                           if o.GetOpType() == UsdGeom.XformOp.TypeTranslate), None)
+                op = _translate_op(UsdGeom.Xformable(c))
                 if op:
                     op.Set(Gf.Vec3d(cargo["pos"][0], cargo["pos"][1], z_slot))
         path = self._make_crate_prim(cargo["asset_key"], cargo["units"], "robot", CARGO_MOUNT_TRANSLATE,
@@ -1806,8 +841,7 @@ class UsdSpawner:
         if not prim or not prim.IsValid():
             return None
         try:
-            op = next((o for o in UsdGeom.Xformable(prim).GetOrderedXformOps()
-                       if o.GetOpType() == UsdGeom.XformOp.TypeTranslate), None)
+            op = _translate_op(UsdGeom.Xformable(prim))
             return [float(v) for v in op.Get(Usd.TimeCode.Default())] if op else None
         except Exception:
             return None
@@ -1883,15 +917,14 @@ class UsdSpawner:
 
     _BACKEND_URL = _cfg.get("backend_url", "http://localhost:8000").rstrip("/")
 
-    def _send_to_backend(self, path: str, method: str, payload: dict = {}) -> tuple[bool, any]:
-        import urllib.request as _ur
+    def _send_to_backend(self, path: str, method: str, payload: dict | None = None) -> tuple[bool, any]:
         url = f"{self._BACKEND_URL}{path}"
         method = method.upper().strip()
-        data = json.dumps(payload).encode("utf-8") if method not in ("GET", "HEAD") else None
+        data = json.dumps(payload or {}).encode("utf-8") if method not in ("GET", "HEAD") else None
         headers = {"Content-Type": "application/json"} if data is not None else {}
         try:
-            req = _ur.Request(url, data=data, headers=headers, method=method)
-            with _ur.urlopen(req, timeout=5) as resp:
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=5) as resp:
                 body = resp.read().decode()
                 carb.log_info(f"[UsdSpawner] {method} {path} → {self._BACKEND_URL}: {body}")
                 try:
@@ -1910,8 +943,8 @@ class UsdSpawner:
     def _load_inventory(self) -> dict:
         """Load the inventory JSON from disk. Returns {} on error."""
         try:
-            if os.path.exists(INVENTORY_FILE):
-                with open(INVENTORY_FILE, "r") as f:
+            if os.path.exists(_INVENTORY_FILE):
+                with open(_INVENTORY_FILE, "r") as f:
                     return json.load(f)
         except Exception as exc:
             carb.log_warn(f"[UsdSpawner] Could not load inventory: {exc}")
@@ -1920,8 +953,8 @@ class UsdSpawner:
     def _save_inventory(self, inventory: dict) -> None:
         """Write the inventory JSON to disk."""
         try:
-            os.makedirs(os.path.dirname(INVENTORY_FILE), exist_ok=True)
-            with open(INVENTORY_FILE, "w") as f:
+            os.makedirs(os.path.dirname(_INVENTORY_FILE), exist_ok=True)
+            with open(_INVENTORY_FILE, "w") as f:
                 json.dump(inventory, f, indent=2)
         except Exception as exc:
             carb.log_warn(f"[UsdSpawner] Could not save inventory: {exc}")
@@ -1963,7 +996,7 @@ class UsdSpawner:
             return
         if isinstance(prim_paths, str):
             prim_paths = [prim_paths]
-        for inv_path in (INVENTORY_FILE, STAGE_PRIMS_FILE):
+        for inv_path in (_INVENTORY_FILE, _STAGE_PRIMS_FILE):
             try:
                 if not os.path.exists(inv_path):
                     continue
@@ -1999,7 +1032,7 @@ class UsdSpawner:
           2. Brand-group prefix     (e.g. "pringles" → pringles_cheese, pringles_bbq ...)
         """
         matched = []
-        for inv_path in (INVENTORY_FILE, STAGE_PRIMS_FILE):
+        for inv_path in (_INVENTORY_FILE, _STAGE_PRIMS_FILE):
             try:
                 if not os.path.exists(inv_path):
                     continue
@@ -2076,6 +1109,50 @@ class UsdSpawner:
     # Delete helpers
     # ------------------------------------------------------------------
 
+    def _shelf_delete_key(self, path: str):
+        """Sort key (front-most, top-most, last column) of a shelf item, None if it has no known rack / position."""
+        prim = omni.usd.get_context().get_stage().GetPrimAtPath(path)
+        dirs = self._rack_dirs.get(str(_custom_data(prim, "rack_id"))) if prim and prim.IsValid() else None
+        pos = self._crate_pos(path) if dirs else None
+        return delete_key(pos, *dirs) if pos else None
+
+    def _drop_above(self, removed: tuple | None, asset_key: str) -> None:
+        """Items of the same SKU stacked above a removed one drop a layer (same idea as the crate drop in _load_crate)."""
+        if not removed:
+            return
+        x, y, z, h = removed
+        for p in self._find_prims_by_asset_key(asset_key):
+            pos = self._crate_pos(p)
+            if pos and abs(pos[0] - x) < 0.01 and abs(pos[1] - y) < 0.01 and pos[2] > z + h / 2.0:
+                self._translate_prim(omni.usd.get_context().get_stage().GetPrimAtPath(p), (pos[0], pos[1], pos[2] - h))
+
+    def _stack_info(self, path: str) -> tuple | None:
+        """(x, y, z, item_h) of a prim about to be removed; call before RemovePrim."""
+        prim = omni.usd.get_context().get_stage().GetPrimAtPath(path)
+        pos = self._crate_pos(path)
+        key = self._get_prim_asset_key(prim) if prim and prim.IsValid() else ""
+        if not pos or not key:
+            return None
+        return (pos[0], pos[1], pos[2], self._get_usd_item_dimensions(key)[2]), key
+
+    def _remove_and_drop(self, path: str) -> bool:
+        """RemovePrim + lower whatever was stacked above it."""
+        info = self._stack_info(path)
+        ok = omni.usd.get_context().get_stage().RemovePrim(path)
+        if ok and info:
+            self._drop_above(*info)
+        return ok
+
+    def _remove_prim(self, path: str, drop: bool = True) -> bool:
+        """Remove one prim and its inventory entry; `drop` lowers items stacked above it (restock repacks the zone itself)."""
+        stage = omni.usd.get_context().get_stage()
+        if not stage.GetPrimAtPath(path).IsValid():
+            return False
+        ok = self._remove_and_drop(path) if drop else stage.RemovePrim(path)
+        if ok:
+            self._inventory_remove(path)
+        return ok
+
     def _delete_usd(self, asset_key: str) -> tuple:
         """
         Remove the most recently spawned prim for the given asset key.
@@ -2100,8 +1177,10 @@ class UsdSpawner:
         self._spawned_prims[asset_key] = valid_tracked  # Clean up dead paths
 
         if valid_tracked:
-            target_path = valid_tracked[-1]
-            if stage.RemovePrim(target_path):
+            # shelf items go front -> back, top layer first; anything without a known rack keeps spawn order
+            keyed = [(k, p) for p in valid_tracked if (k := self._shelf_delete_key(p))]
+            target_path = max(keyed)[1] if keyed else valid_tracked[-1]
+            if self._remove_and_drop(target_path):
                 self._spawned_prims[asset_key].remove(target_path)
                 carb.log_info(f"[UsdSpawner] Deleted tracked prim: {target_path}")
                 return True, target_path
@@ -2115,9 +1194,10 @@ class UsdSpawner:
             return False, f"No prims found for {asset_key}"
 
         # Grab the highest-numbered prim on the stage
-        target_path = existing_paths[-1]
+        keyed = [(k, p) for p in existing_paths if (k := self._shelf_delete_key(p))]
+        target_path = max(keyed)[1] if keyed else existing_paths[-1]
 
-        if stage.RemovePrim(target_path):
+        if self._remove_and_drop(target_path):
             self._inventory_remove(target_path)
             carb.log_info(f"[UsdSpawner] Successfully deleted fallback prim: {target_path}")
             return True, target_path
@@ -2143,7 +1223,7 @@ class UsdSpawner:
             deleted = []
             for pp in prim_paths:
                 if stage.GetPrimAtPath(pp).IsValid():
-                    stage.RemovePrim(pp)
+                    self._remove_and_drop(pp)
                     deleted.append(pp)
                     carb.log_info(f"[UsdSpawner] Batch-deleted '{pp}'")
             if deleted:
@@ -2203,8 +1283,7 @@ class UsdSpawner:
         # ── Single direct path (selected-prim delete) ─────────────────────────
         if prim_path:
             if stage.GetPrimAtPath(prim_path).IsValid():
-                stage.RemovePrim(prim_path)
-                self._inventory_remove(prim_path)
+                self._remove_prim(prim_path)
                 carb.log_info(f"[UsdSpawner] Deleted selected prim '{prim_path}'")
                 self._reply_delete({"result": "success", "prim_path": prim_path, "count": 1, "error": ""})
             else:
@@ -2579,10 +1658,7 @@ class UsdSpawner:
                 orient_op.Set(new_q)
 
             # Apply translation delta (offset change since last save)
-            translate_op = next(
-                (op for op in ops if op.GetOpType() == UsdGeom.XformOp.TypeTranslate),
-                None,
-            )
+            translate_op = _translate_op(xform)
             if translate_op is not None and (delta_x or delta_y or delta_z):
                 cur = translate_op.Get(Usd.TimeCode.Default())
                 translate_op.Set(Gf.Vec3d(
@@ -2916,8 +1992,7 @@ class UsdSpawner:
             incident_type = random.choice(all_types)
 
         # Create an incident_id (the simulation passes its own so both sides can refer to the same incident)
-        import time as _time
-        incident_id = payload.get("incident_id") or f"{incident_type}_{int(_time.time() * 1000)}"
+        incident_id = payload.get("incident_id") or f"{incident_type}_{int(time.time() * 1000)}"
         # Fire incidents use Flow prims, not USD assets — delegate
         if incident_type == "fire":
             position = self._pick_random_ground_position()
@@ -3023,7 +2098,7 @@ class UsdSpawner:
                 prim = stage.GetPrimAtPath(incident["prim_path"])
                 if prim.IsValid():
                     stage.RemovePrim(Sdf.Path(incident["prim_path"]))
-                    self._spawned_prims[asset_key] = [ prim_path for prim_path in self._spawned_prims[asset_key] if prim_path != incident["prim_path"]]
+                    self._spawned_prims[asset_key] = [p for p in self._spawned_prims.get(asset_key, []) if p != incident["prim_path"]]
                     self._inventory_remove([incident["prim_path"]])
                     carb.log_info(f"[UsdSpawner] incident resolved: incident_type={incident_type} incident_id={incident_id}")
                     get_eventdispatcher().dispatch_event("incidentDeleteResponse", payload={

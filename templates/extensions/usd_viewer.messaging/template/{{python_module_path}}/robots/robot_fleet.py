@@ -34,7 +34,7 @@ from .robot_controller import (
     get_enabled_robot_ids,
     get_primary_robot_id,
     get_robot_controller_by_id,
-    get_robot_robot_key,
+    resolve_robot_key,
 )
 from .robot_nav_mesh import get_robot_nav_mesh_for
 
@@ -74,7 +74,7 @@ class FleetController:
 
     @staticmethod
     def _prim_exists(prim_path: str) -> bool:
-        """Return True if *prim_path* get_robots to a valid prim on the stage."""
+        """Return True if *prim_path* resolves to a valid prim on the stage."""
         try:
             import omni.usd
             stage = omni.usd.get_context().get_stage()
@@ -103,7 +103,7 @@ class FleetController:
         if not robot_id:
             return None
 
-        key = get_robot_robot_key(robot_id)
+        key = resolve_robot_key(robot_id)
         if key is None:
             carb.log_warn(f"[RobotFleet] Unknown robot_id '{robot_id}' — returning None")
             return None
@@ -235,7 +235,7 @@ class FleetController:
 
     def stop_robot_stream(self, robot_id: Optional[str] = None) -> Dict[str, Any]:
         """Turn a single robot's camera stream off (other robots keep streaming)."""
-        robot_controller = self.get(robot_id)
+        robot_controller = self.get_robot(robot_id)
         if robot_controller is None:
             return {"ok": False, "error": "No robot available"}
         return robot_controller.stop_camera_stream()
@@ -256,8 +256,12 @@ class FleetController:
     # robot is still driven by its own single RobotController instance.
     # ------------------------------------------------------------------
 
-    def _target(self, robot_id: Optional[str] = None) -> Optional[RobotController]:
-        return self.get_robot(robot_id)
+    def _target(self, robot_id: Optional[str] = None) -> RobotController:
+        """Resolve *robot_id* (None = primary) or raise ValueError if unknown."""
+        robot_controller = self.get_robot(robot_id)
+        if robot_controller is None:
+            raise ValueError(f"Unknown robot '{robot_id}'" if robot_id else "No robot available")
+        return robot_controller
 
     @staticmethod
     def _tag(result: Optional[Dict[str, Any]], robot_id: Optional[str]) -> Dict[str, Any]:
