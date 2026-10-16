@@ -45,7 +45,7 @@ _FIRE_CFG = {
     # Emitter (0.10 m radius = 20 cm wide fire base)
     "emitter_radius":            0.30,
     "emitter_temperature":       2.0,    # Initial ignition heat; combustion generates the rest
-    "emitter_fuel":              3.0,    # Primary driver of flame height in Flow combustion
+    "emitter_fuel":              1.5,    # Primary driver of flame height in Flow combustion
     "emitter_smoke":             50,    # Additional base smoke
     "emitter_couple_temp":       10.0,
     "emitter_couple_fuel":       2.0,   # Fast fuel injection so flame core stays solid
