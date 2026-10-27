@@ -7,7 +7,7 @@ configured robot and fronts all of them:
 
     ``get_robot_fleet()`` is the primary entrypoint
   • Every command can be routed to a specific robot via ``robot_id``
-    (defaulting to the primary robot when omitted).
+    (``robot_id`` is required — there is no implicit default robot).
   • Under the hood each robot is driven by its own single
     ``RobotController`` instance (own drive controller, camera, nav-mesh
     view); use ``get_robot_controller_by_id()`` to reach one directly.
@@ -19,9 +19,6 @@ Responsibilities:
   • Validate that each robot's prim + camera prim exist before spinning it up
     (a missing robot is logged and skipped, not fatal to the fleet).
   • Provide per-robot on/off streaming and aggregate status.
-
-The primary robot (first enabled entry) is the default target when a caller
-does not specify a robot_id — this keeps single-robot callers working.
 """
 
 from typing import Any, Dict, List, Optional
@@ -32,7 +29,6 @@ from .robot_controller import (
     ROBOT_CONFIG_DATA,
     RobotController,
     get_enabled_robot_ids,
-    get_primary_robot_id,
     get_robot_controller_by_id,
     resolve_robot_key,
 )
@@ -91,18 +87,13 @@ class FleetController:
     # ------------------------------------------------------------------
 
 
-    def get_robot(self, robot_id: Optional[str] = None) -> Optional[RobotController]:
+    def get_robot(self, robot_id: str) -> Optional[RobotController]:
         """
         Get or lazily create + initialize the controller for *robot_id*.
 
         Starts that robot's camera stream if its config is enabled.  Returns
         None if the id is unknown/empty.
         """
-        if robot_id is None:
-            robot_id = get_primary_robot_id()
-        if not robot_id:
-            return None
-
         key = resolve_robot_key(robot_id)
         if key is None:
             carb.log_warn(f"[RobotFleet] Unknown robot_id '{robot_id}' — returning None")
@@ -226,14 +217,14 @@ class FleetController:
     # Per-robot streaming on/off + aggregate status
     # ------------------------------------------------------------------
 
-    def start_robot_stream(self, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def start_robot_stream(self, robot_id: str) -> Dict[str, Any]:
         """Turn a single robot's camera stream on."""
         robot_controller = self.get_robot(robot_id)
         if robot_controller is None:
             return {"ok": False, "error": "No robot available"}
         return robot_controller.start_camera_stream()
 
-    def stop_robot_stream(self, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def stop_robot_stream(self, robot_id: str) -> Dict[str, Any]:
         """Turn a single robot's camera stream off (other robots keep streaming)."""
         robot_controller = self.get_robot(robot_id)
         if robot_controller is None:
@@ -256,11 +247,11 @@ class FleetController:
     # robot is still driven by its own single RobotController instance.
     # ------------------------------------------------------------------
 
-    def _target(self, robot_id: Optional[str] = None) -> RobotController:
-        """Resolve *robot_id* (None = primary) or raise ValueError if unknown."""
+    def _target(self, robot_id: str) -> RobotController:
+        """Resolve *robot_id* or raise ValueError if missing/unknown."""
         robot_controller = self.get_robot(robot_id)
         if robot_controller is None:
-            raise ValueError(f"Unknown robot '{robot_id}'" if robot_id else "No robot available")
+            raise ValueError(f"Unknown robot '{robot_id}'" if robot_id else "robot_id is required")
         return robot_controller
 
     @staticmethod
@@ -273,22 +264,22 @@ class FleetController:
         return result or {}
 
     # -- drive / direct input ----------------------------------------
-    def move_forward(self, distance: float = 0.50, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def move_forward(self, distance: float = 0.50, *, robot_id: str) -> Dict[str, Any]:
         return self._target(robot_id).move_forward(distance)
 
-    def move_backward(self, distance: float = 0.50, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def move_backward(self, distance: float = 0.50, *, robot_id: str) -> Dict[str, Any]:
         return self._target(robot_id).move_backward(distance)
 
-    def turn_left(self, degrees: float = 90.0, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def turn_left(self, degrees: float = 90.0, *, robot_id: str) -> Dict[str, Any]:
         return self._target(robot_id).turn_left(degrees)
 
-    def turn_right(self, degrees: float = 90.0, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def turn_right(self, degrees: float = 90.0, *, robot_id: str) -> Dict[str, Any]:
         return self._target(robot_id).turn_right(degrees)
 
-    def stop(self, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def stop(self, robot_id: str) -> Dict[str, Any]:
         return self._target(robot_id).stop()
 
-    def reset(self, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def reset(self, robot_id: str) -> Dict[str, Any]:
         return self._target(robot_id).reset()
 
     def stop_all(self) -> Dict[str, Any]:
@@ -299,18 +290,18 @@ class FleetController:
         }
 
     # -- navigation --------------------------------------------------
-    def navigate_to_point(self, name: str, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def navigate_to_point(self, name: str, robot_id: str) -> Dict[str, Any]:
         return self._target(robot_id).navigate_to_point(name)
 
     def navigate_to_coords(
-        self, x: float, y: float, yaw: Optional[float] = None, robot_id: Optional[str] = None
+        self, x: float, y: float, yaw: Optional[float] = None, *, robot_id: str
     ) -> Dict[str, Any]:
         return self._target(robot_id).navigate_to_coords(x, y, yaw)
 
-    def navigate_route(self, route_name: str, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def navigate_route(self, route_name: str, robot_id: str) -> Dict[str, Any]:
         return self._target(robot_id).navigate_route(route_name)
 
-    def return_to_base(self, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def return_to_base(self, robot_id: str) -> Dict[str, Any]:
         return self._target(robot_id).return_to_base()
 
     async def navigate_to_and_wait(
@@ -319,7 +310,7 @@ class FleetController:
         y: float,
         target_yaw: Optional[float] = None,
         timeout: float = 120.0,
-        robot_id: Optional[str] = None,
+        *, robot_id: str,
     ) -> bool:
         return await self._target(robot_id).navigate_to_and_wait(
             x, y, target_yaw=target_yaw, timeout=timeout
@@ -327,27 +318,27 @@ class FleetController:
 
     # -- camera ------------------------------------------------------
     async def capture_frame_low_res(
-        self, width: int = 250, quality: int = 50, robot_id: Optional[str] = None
+        self, width: int = 250, quality: int = 50, *, robot_id: str
     ) -> Dict[str, Any]:
         result = await self._target(robot_id).capture_frame_low_res(width=width, quality=quality)
         return self._tag(result, robot_id)
 
     async def capture_frame_full_res(
-        self, width: int = 400, height: int = 1000, quality: int = 90, robot_id: Optional[str] = None
+        self, width: int = 400, height: int = 1000, quality: int = 90, *, robot_id: str
     ) -> Dict[str, Any]:
         result = await self._target(robot_id).capture_frame_full_res(
             width=width, height=height, quality=quality
         )
         return self._tag(result, robot_id)
 
-    def get_camera_stream_status(self, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def get_camera_stream_status(self, robot_id: str) -> Dict[str, Any]:
         return self._target(robot_id).get_camera_stream_status()
 
     # -- status / nav data -------------------------------------------
-    def get_status(self, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def get_status(self, robot_id: str) -> Dict[str, Any]:
         return self._target(robot_id).get_status()
 
-    def build_nav_mesh(self, robot_id: Optional[str] = None) -> Dict[str, Any]:
+    def build_nav_mesh(self, robot_id: str) -> Dict[str, Any]:
         return self._target(robot_id).build_nav_mesh()
 
     def build_nav_mesh_all(self) -> Dict[str, Any]:
@@ -377,28 +368,28 @@ class FleetController:
                 results[robot_id] = {"built": False, "error": str(e)}
         return results
 
-    def get_grid_data(self, robot_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def get_grid_data(self, robot_id: str) -> Optional[Dict[str, Any]]:
         return self._target(robot_id).get_grid_data()
 
-    def get_nav_positions(self, robot_id: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    def get_nav_positions(self, robot_id: str) -> Dict[str, Dict[str, Any]]:
         return self._target(robot_id).get_nav_positions()
 
-    def get_routes(self, robot_id: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    def get_routes(self, robot_id: str) -> Dict[str, Dict[str, Any]]:
         return self._target(robot_id).get_routes()
 
-    def get_shelf_analysis_routes(self, robot_id: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    def get_shelf_analysis_routes(self, robot_id: str) -> Dict[str, Dict[str, Any]]:
         return self._target(robot_id).get_shelf_analysis_routes()
 
-    def get_incident_detection_routes(self, robot_id: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    def get_incident_detection_routes(self, robot_id: str) -> Dict[str, Dict[str, Any]]:
         return self._target(robot_id).get_incident_detection_routes()
 
-    def reload_from_disk(self, robot_id: Optional[str] = None) -> None:
+    def reload_from_disk(self, robot_id: str) -> None:
         self._target(robot_id).reload_from_disk()
 
     def set_on_status(
         self,
         cb,
-        robot_id: Optional[str] = None,
+        robot_id: str,
     ) -> None:
         self._target(robot_id).set_on_status(cb)
 

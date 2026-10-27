@@ -285,7 +285,7 @@ class APIServer:
         try:
             from .robots.robot_fleet import get_robot_fleet
 
-            robot_id = request.query.get("robot_id")  # optional; defaults to primary
+            robot_id = request.query.get("robot_id")  # required
             robot_controller = get_robot_fleet().get_robot(robot_id)
             if robot_controller is None:
                 return web.json_response(
@@ -335,7 +335,7 @@ class APIServer:
         try:
             from .robots.robot_fleet import get_robot_fleet
 
-            robot_id = request.query.get("robot_id")  # optional; defaults to primary
+            robot_id = request.query.get("robot_id")  # required
             robot_controller = get_robot_fleet().get_robot(robot_id)
             if robot_controller is None:
                 return web.json_response(
@@ -378,7 +378,7 @@ class APIServer:
         try:
             data = await request.json()
             route = data.get("route", "").strip()
-            robot_id = data.get("robot_id")  # optional; defaults to primary
+            robot_id = data.get("robot_id")  # required
             if not route:
                 return web.json_response(
                     {"success": False, "error": "'route' field is required in JSON body"},

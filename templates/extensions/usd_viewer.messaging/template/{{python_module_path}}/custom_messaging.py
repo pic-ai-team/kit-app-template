@@ -1186,7 +1186,7 @@ class CustomMessageManager:
 
         # Initialize the robot fleet and pick the target robot for this run.
         self._init_robot()
-        robot_id = payload.get("robot_id")  # optional; defaults to primary
+        robot_id = payload.get("robot_id")  # required
         fleet = self._robot_fleet
         robot_controller = fleet.get_robot(robot_id)  # a concrete single-robot RobotController
         if robot_controller is None:
@@ -2101,7 +2101,7 @@ class CustomMessageManager:
         command = payload.get('command', '')
         distance = float(payload.get('distance', 0.50))
         degrees = float(payload.get('degrees', 90.0))
-        robot_id = payload.get('robot_id')  # optional; defaults to primary
+        robot_id = payload.get('robot_id')  # required
 
         robot_fleet = self._robot_fleet
         if command == 'forward':
