@@ -54,14 +54,18 @@ INCIDENT_ASSETS: dict[str, str] = {
 # ---------------------------------------------------------------------------
 # Warehouse crate configuration (visual side only — the backend tracks items, not crates).
 # Crates are programmatic UsdGeom.Cube prims under CRATE_ROOT, each tagged with custom data
-# asset_key / unit_count / location ("dock"|"normal"|"cooling"|"robot") so the stage scan can
-# build the backend's item twin.
+# unit_count / location ("dock"|"normal"|"robot"). A crate holds anonymous items (no SKU): at a location
+# there are ceil(items there / crate_packing()) crates, so the same crate means the same unit count everywhere.
 # ---------------------------------------------------------------------------
 # Parent prim for crate prims Kit spawns.
 CRATE_ROOT = "/World/Crates"
-WAREHOUSE_CRATE_CAPACITY: int = int(_cfg.get("crate_capacity", 10))          # items/crate, last-resort only (see crate_packing)
+WAREHOUSE_CRATE_CAPACITY: int = int(_cfg.get("crate_capacity", 10))          # items/crate until the first state pull (see crate_packing)
 WAREHOUSE_CRATE_SIZE = _cfg.get("warehouse_crate_size", [0.55, 0.40, 0.40])  # fallback cube [len, width, height], meters (x,y,z)
-WAREHOUSE_CRATE_SLOTS: dict = _cfg.get("warehouse_crate_slots", {"dock": [], "normal": [], "cooling": []})
+WAREHOUSE_CRATE_SLOTS: dict = _cfg.get("warehouse_crate_slots", {"dock": [], "normal": []})
+for _loc, _slots in WAREHOUSE_CRATE_SLOTS.items():  # a repeated position is one physical slot: _next_free_slot sees it as taken
+    _dup = len(_slots) - len({tuple(s[:3]) for s in _slots})
+    if _dup:
+        carb.log_warn(f"[UsdSpawner] warehouse_crate_slots['{_loc}']: {_dup} of {len(_slots)} slots repeat a position, only {len(_slots) - _dup} are usable")
 WAREHOUSE_CRATE_ROTATIONS: dict = _cfg.get("warehouse_crate_rotations", {})  # location -> yaw degrees about the up (z) axis
 
 
@@ -71,16 +75,16 @@ def set_warehouse_capacity(caps: dict | None) -> None:
         WAREHOUSE_CAPACITY.update({k: int(v) for k, v in caps.items()})
 
 
-def crate_packing(location: str) -> int:
-    """Items per crate for `location`: ceil(backend capacity / that location's slot count).
+def crate_packing() -> int:
+    """Items per crate, one number for the whole building (a crate keeps its size when it moves dock -> storage).
 
-    Sized against the ceiling rather than current stock so full stock still renders, since the
-    backend clamps items per location to its own capacity. Until the first state pull (or for a
-    location with no slots, e.g. cooling) we fall back to crate_capacity.
+    max over locations of ceil(backend capacity / slot count), so full stock fits every location's slots. Keep
+    capacity == slots x this (WarehouseConfig) or the roomier location shows empty slots when full. Until the first
+    state pull we fall back to crate_capacity.
     """
-    n_slots = len(WAREHOUSE_CRATE_SLOTS.get(location) or [])
-    cap = WAREHOUSE_CAPACITY.get(location, 0)
-    return max(1, -(-cap // n_slots)) if n_slots and cap else WAREHOUSE_CRATE_CAPACITY
+    per_slot = {loc: -(-WAREHOUSE_CAPACITY[loc] // len(slots)) for loc, slots in WAREHOUSE_CRATE_SLOTS.items()
+                if slots and WAREHOUSE_CAPACITY.get(loc)}
+    return max(per_slot.values()) if per_slot else WAREHOUSE_CRATE_CAPACITY
 
 
 _crate_usd_file = _cfg.get("warehouse_crate_usd_file", "")  # relative to usd_base, like ASSET_LIBRARY entries
@@ -108,7 +112,7 @@ _SLOT_STOP: dict = {_round_slot_position(s): s[3] for slots in WAREHOUSE_CRATE_S
 
 
 def slot_stop(location: str, pos) -> str:
-    """Robot stop for a crate slot; locations whose slots carry no tag are their own stop ('dock', 'cooling')."""
+    """Robot stop for a crate slot; locations whose slots carry no tag are their own stop ('dock')."""
     return _SLOT_STOP.get(_round_slot_position(pos), location)
 
 
@@ -191,6 +195,85 @@ ASSET_LIBRARY: dict[str, str] = {
         ("recycle_bin",              "recycle-bin.usdz"),
         ("shelf",                    "shelf.usdz"),
         ("crate",                    "crate.usdz"),
+        ("container",                    "container.usdz"),
+    ]},
+    **{k: f"{_USD_BASE}/{f}" for k, f in [
+        # 7-Eleven CSV: alcoholic_beverages
+        ("bar_beer",                   "bar_beer.usdz"),
+        ("Heineken_beer",              "Heineken_beer.usdz"),
+        ("taiwan_beer",                "taiwan_beer.usdz"),
+        ("yebisu_beer",                "yebisu_beer.usdz"),
+        # 7-Eleven CSV: beverages
+        ("asparagus_juice",            "asparagus_juice.usdz"),
+        ("Bce_juice",                  "Bce_juice.usdz"),
+        ("black_milk_tea",             "black_milk_tea.usdz"),
+        ("coca_cola_original_taste_special_edition","coca_cola_original_taste_special_edition.usdz"),
+        ("coke_original_flavor_can",   "coke_original_flavor_can.usdz"),
+        ("creamy_caffe",               "creamy_caffe.usdz"),
+        ("extra_dark_roast",           "extra_dark_roast.usdz"),
+        ("heysong_can",                "heysong_can.usdz"),
+        ("konjac_drink",               "konjac_drink.usdz"),
+        ("master_dark_roast",          "master_dark_roast.usdz"),
+        ("mikku",                      "mikku.usdz"),
+        ("monster",                    "monster.usdz"),
+        ("mon_passion_latte",          "mon_passion_latte.usdz"),
+        ("mon_passion_mocha",          "mon_passion_mocha.usdz"),
+        ("MrBrown_coffee",             "MrBrown_coffee.usdz"),
+        ("nescafe",                    "nescafe.usdz"),
+        ("no_sugar_soymilk",           "no_sugar_soymilk.usdz"),
+        ("oatside",                    "oatside.usdz"),
+        ("oatside_coffee_latte",       "oatside_coffee_latte.usdz"),
+        ("orangeade",                  "orangeade.usdz"),
+        ("ovaltine",                   "ovaltine.usdz"),
+        ("pepsi",                      "pepsi.usdz"),
+        ("powerbomb_energy_drink",     "powerbomb_energy_drink.usdz"),
+        ("premium_milk_tea",           "premium_milk_tea.usdz"),
+        ("pure_coconut_juice_can",     "pure_coconut_juice_can.usdz"),
+        ("redbull",                    "redbull.usdz"),
+        ("red_tea_drink",              "red_tea_drink.usdz"),
+        ("smart_c_oshi_oshi",          "smart_c_oshi_oshi.usdz"),
+        ("sprite_can",                 "sprite_can.usdz"),
+        ("uni_fresh_milk",             "uni_fresh_milk.usdz"),
+        ("vitali_drink",               "vitali_drink.usdz"),
+        ("Yogu_yogu",                  "Yogu_yogu.usdz"),
+        # 7-Eleven CSV: conserved_food
+        ("canned_pork_curry",          "canned_pork_curry.usdz"),
+        ("canned_vegetables",          "canned_vegetables.usdz"),
+        ("roast_eel_can",              "roast_eel_can.usdz"),
+        ("valda_candy",                "valda_candy.usdz"),
+        # 7-Eleven CSV: fresh_food
+        ("banana",                     "banana.usdz"),
+        ("beef_tap_burrito",           "beef_tap_burrito.usdz"),
+        ("cheese_ham_and_egg_sandwich","cheese_ham_and_egg_sandwich.usdz"),
+        ("croissant",                  "croissant.usdz"),
+        ("fresh_fruit",                "fresh_fruit.usdz"),
+        ("goldilocks_butter_cake_slice","goldilocks_butter_cake_slice.usdz"),
+        ("grilled_mentaiko_and_salmon","grilled_mentaiko_and_salmon.usdz"),
+        ("lee_kum_kee_sauce",          "lee_kum_kee_sauce.usdz"),
+        ("lee_kum_kee_spicy_sauce",    "lee_kum_kee_spicy_sauce.usdz"),
+        ("salmon_and_salmon_rice",     "salmon_and_salmon_rice.usdz"),
+        ("spiced_ham_and_cheese_sandwich","spiced_ham_and_cheese_sandwich.usdz"),
+        ("yoghurt_6g",                 "yoghurt_6g.usdz"),
+        # 7-Eleven CSV: instant_noodles
+        ("prince_noodles_bowl",        "prince_noodles_bowl.usdz"),
+        # 7-Eleven CSV: snacks
+        ("chips_ahoy",                 "chips_ahoy.usdz"),
+        ("choco_rolls",                "choco_rolls.usdz"),
+        ("hi_chew_bubble_gum",         "hi_chew_bubble_gum.usdz"),
+        ("mango_jelly",                "mango_jelly.usdz"),
+        ("meiji_cocoa95",              "meiji_cocoa95.usdz"),
+        ("milk_peanut_soup",           "milk_peanut_soup.usdz"),
+        ("pocky",                      "pocky.usdz"),
+        ("pringles_original_mini",     "pringles_original_mini.usdz"),
+        ("pudding",                    "pudding.usdz"),
+        # 7-Eleven CSV: utility
+        ("anti_bacterial_wipes",       "anti_bacterial_wipes.usdz"),
+        ("cerave",                     "cerave.usdz"),
+        ("gillette",                   "gillette.usdz"),
+        ("pomade",                     "pomade.usdz"),
+        ("umbrella_blue",              "umbrella_blue.usdz"),
+        ("umbrella_gray",              "umbrella_gray.usdz"),
+
     ]},
     **{k: f"{_USD_ASSETS}/{f}" for k, f in [
         # Snacks (USD-Assets)

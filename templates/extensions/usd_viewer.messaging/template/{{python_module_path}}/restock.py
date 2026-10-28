@@ -92,6 +92,7 @@ class RestockMixin:
             item_w, item_d, item_h = self._get_usd_item_dimensions(asset_key)
             stackable = any(i.get("asset_key") == asset_key and i.get("stackable") for i in sequence)
             n_layers = layers(available_shelf_height, item_h, stackable)
+            n_layers = min(n_layers, 4) # Allow maximum 4 stacked items
             stack_h = n_layers * item_h
             # 5. Clear Foreign Objects (Oriented Spatial Sweep)
             # Calculate the geometric center of the target zone for the overlap query

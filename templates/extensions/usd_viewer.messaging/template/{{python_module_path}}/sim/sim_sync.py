@@ -263,8 +263,9 @@ class SimSync:
             elif kind == "customer_leave":
                 self._customer_leave(event["id"])
             elif kind == "delivery":
-                for units in crate_sizes(int(event["qty"]), crate_packing("dock")):
-                    usd_spawner._spawn_crate("dock", event["sku"], units)
+                # anonymous crates: top the dock up so it holds the delivered items too (the next reconcile settles it exactly)
+                have = usd_spawner._crate_index().get("dock", [])
+                self._reconcile_crates(usd_spawner, "dock", sum(u for _, u in have) + int(event["qty"]), have)
             elif kind == "incident_spawn":
                 usd_spawner._on_incident_spawn_request({"incident_type": event["incident_type"], "incident_id": str(event["id"])})
             elif kind == "incident_clear":
@@ -379,14 +380,14 @@ class SimSync:
             self._rack_cache.clear()
             self._phys_limit.clear()
             self._cache_owner = usd_spawner
-        storage = state.get("storage", {})
+        known = state.get("skus", [])
         items = state.get("items", {})
         app = omni.kit.app.get_app()
 
         # 1. store shelf items (only SKUs the sim knows; other stage items are left alone)
         have = usd_spawner._count_store_items()
         want = {k: min(n, self._phys_limit.get(k, n)) for k, n in items.get("shelf", {}).items()}
-        add, rem = diff_counts(want, {k: v for k, v in have.items() if k in storage})
+        add, rem = diff_counts(want, {k: v for k, v in have.items() if k in known})
         drift = bool(sku) and any(k != sku for k in (*add, *rem))
         if sku:  # task landing: the robot's SKU only; any other diff is drift, left to the next heartbeat
             add, rem = {k: v for k, v in add.items() if k == sku}, {k: v for k, v in rem.items() if k == sku}
@@ -404,15 +405,10 @@ class SimSync:
         if shelf_only:  # a crate is still on the robot: it is not in the crate index, a crate pass would duplicate it
             return drift
 
-        # 2. visual crates: dock + warehouse sections (units -> ceil(units / capacity) crates)
-        want_crates: dict = {}
-        for sku, n in items.get("dock", {}).items():
-            want_crates[("dock", sku)] = n
-        for sku, n in items.get("warehouse", {}).items():
-            want_crates[(storage.get(sku, "normal"), sku)] = n
+        # 2. visual crates: dock + warehouse (all items of a location -> ceil(items / crate_packing()) crates)
         have_crates = usd_spawner._crate_index()
-        for key in want_crates.keys() | {k for k in have_crates if k[1] in storage}:
-            self._reconcile_crates(usd_spawner, key, want_crates.get(key, 0), have_crates.get(key, []))
+        for loc, where in (("dock", "dock"), ("normal", "warehouse")):
+            self._reconcile_crates(usd_spawner, loc, sum(items.get(where, {}).values()), have_crates.get(loc, []))
         await app.next_update_async()
 
         # 3. customers: rebuild from the snapshot (static props)
@@ -444,9 +440,8 @@ class SimSync:
         return done
 
     @staticmethod
-    def _reconcile_crates(usd_spawner, key: tuple, units: int, actual: list) -> None:
-        loc, sku = key
-        desired = crate_sizes(units, crate_packing(loc))
+    def _reconcile_crates(usd_spawner, loc: str, units: int, actual: list) -> None:
+        desired = crate_sizes(units, crate_packing())
         # highest crates first: a stack must lose/keep its top, never its middle (usd_spawner._crate_z)
         actual = sorted(actual, key=lambda pa: -usd_spawner._crate_z(pa[0]))
         for path, _ in actual[len(desired):]:
@@ -455,7 +450,7 @@ class SimSync:
             if i < len(actual):
                 if actual[i][1] != size:
                     omni.usd.get_context().get_stage().GetPrimAtPath(actual[i][0]).SetCustomDataByKey("unit_count", size)
-            elif usd_spawner._spawn_crate(loc, sku, size) is None:
+            elif usd_spawner._spawn_crate(loc, size) is None:
                 break
 
     @staticmethod
@@ -522,7 +517,7 @@ class SimSync:
         if not ok:
             carb.log_warn(f"[SimSync] task {tid} {task.get('kind')} blocked: {err}")
         duration = time.monotonic() - t0
-        reason = err.split(":")[0] if err.split(":")[0] in ("customer_blocked", "unreachable") else ""
+        reason = err.split(":")[0][:80]  # customer_blocked | unreachable | incident_gone | the raw nav error
         robot_controller = get_robot_fleet().get_robot(robot_id)
         waited = round(getattr(robot_controller, "waited_s", 0.0), 1)
         try:
@@ -703,14 +698,15 @@ class SimSync:
 
     async def _execute_warehouse(self, task: dict, robot_id: str) -> tuple[bool, str]:
         """One crate per trip (the robot carries one): pick up at its stop -> destination -> unload.
-        DOCK_TO_WAREHOUSE: dock -> stop of a free slot of the SKU's section, the crate is set down in that slot.
+        Crates hold anonymous items, so any crate serves any SKU: ceil(qty / crate_packing()) trips.
+        DOCK_TO_WAREHOUSE: dock -> stop of a free warehouse slot, the crate is set down in that slot.
         WAREHOUSE_TO_SHELF: stop holding the crate -> the SKU's restock route; a crate only partly used stays on the
         robot (see _leftover) and goes back to its slot with the rest once the shelf is synced. A leg without a visible
-        crate (cooling has no slots, stack not built) still drives."""
-        kind, sku, qty, storage = task["kind"], task.get("sku"), int(task.get("qty", 0)), task.get("storage", "normal")
+        crate (stack not built) still drives."""
+        kind, sku, qty, storage = task["kind"], task.get("sku"), int(task.get("qty", 0)), "normal"
         usd, putaway = self._get_usd_spawner(), kind == "DOCK_TO_WAREHOUSE"
         places = self._places(get_robot_fleet().get_robot(robot_id))
-        trips = plan_pickups(usd._crates_of("dock" if putaway else storage, sku), qty) if usd and sku else []
+        trips = plan_pickups(usd._crates_of("dock" if putaway else storage), qty, crate_packing()) if usd and sku else []
         for path, take, units, stop in trips or [(None, 0, 0, storage)]:
             # ponytail: a putaway moves whole crates; a clamped last crate is corrected by the reconcile after completion
             err = await self._drive(robot_id, DOCK_POSITION if putaway else map_warehouse_stop_route(stop), optional=not putaway and path is None)
@@ -728,7 +724,7 @@ class SimSync:
                 usd._put_crate(on_robot, location=storage, pos=slot)
             elif putaway or take >= units:  # nowhere to show it / fully used up: the crate is gone
                 if putaway:
-                    carb.log_warn(f"[SimSync] no free crate slot in '{storage}' for {sku}: the crate is not shown")
+                    carb.log_warn(f"[SimSync] no free crate slot in '{storage}': the crate is not shown")
                 usd._remove_crate(on_robot)
             else:  # partly used: the crate stays on the robot; _run_locked drives it home after the shelf is synced
                 self._leftover[int(task["task_id"])] = (on_robot, units - take, stop)

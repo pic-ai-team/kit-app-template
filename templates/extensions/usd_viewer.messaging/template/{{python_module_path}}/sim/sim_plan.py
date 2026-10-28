@@ -28,7 +28,7 @@ def backend_robot(kind: str) -> str:
 
 
 def map_warehouse_stop_route(stop: str) -> str:
-    """Place (nav point or route) of a crate stop: 'normal1'/'normal2' when the slots are tagged, else the location ('normal', 'cooling')."""
+    """Place (nav point or route) of a crate stop: 'normal1'/'normal2' when the slots are tagged, else the location ('normal')."""
     return f"robot_warehouse_{stop}"
 
 
@@ -38,20 +38,20 @@ def map_restock_route(sku: str, places) -> str:
     return name if name in places else "robot_warehouse_restock_fallback"
 
 
-def plan_pickups(crates: list[tuple[str, int, str, float]], qty: int) -> list[tuple[str, int, int, str]]:
+def plan_pickups(crates: list[tuple[str, int, str, float]], qty: int, full: int) -> list[tuple[str, int, int, str]]:
     """crates [(path, units, stop, z)] -> trips [(path, take, units, stop)] covering `qty` units, one crate per trip.
-    The stop holding the most units goes first, each stack is worked top-first; only the last crate can be partly used."""
-    by_stop: dict[str, list] = {}
-    for path, units, stop, z in crates:
-        by_stop.setdefault(stop, []).append((z, path, units))
+    Crates are anonymous, so any crate will do: an opened one (< `full` units) is used up before a full one is opened,
+    then the stop holding the most units goes first, each stack is worked top-first; only the last crate can be partly used."""
+    stop_units: dict[str, int] = {}
+    for _, units, stop, _ in crates:
+        stop_units[stop] = stop_units.get(stop, 0) + units
     out, left = [], qty
-    for stop in sorted(by_stop, key=lambda s: -sum(u for _, _, u in by_stop[s])):
-        for _, path, units in sorted(by_stop[stop], key=lambda c: -c[0]):
-            if left <= 0:
-                return out
-            take = min(units, left)
-            out.append((path, take, units, stop))
-            left -= take
+    for path, units, stop, _ in sorted(crates, key=lambda c: (c[1] >= full, -stop_units[c[2]], c[2], -c[3])):
+        if left <= 0:
+            break
+        take = min(units, left)
+        out.append((path, take, units, stop))
+        left -= take
     return out
 
 
@@ -74,20 +74,18 @@ def diff_counts(desired: dict[str, int], actual: dict[str, int]) -> tuple[dict[s
     return add, rem
 
 
-def crate_count(count: int, capacity: int) -> int:
-    return math.ceil(count / capacity) if count > 0 else 0
-
-
 if __name__ == "__main__":  # python sim_plan.py
     assert map_warehouse_stop_route("normal1") == "robot_warehouse_normal1"
     assert map_restock_route("Pringles", {"robot_warehouse_restock_pringles"}) == "robot_warehouse_restock_pringles"
     assert map_restock_route("lays", {"robot_warehouse_restock_pringles"}) == "robot_warehouse_restock_fallback"
     assert backend_robot("DOCK_TO_WAREHOUSE") == backend_robot("WAREHOUSE_TO_SHELF") == "warehouse"
     assert backend_robot("SHELF_INSPECTION") == "service"
-    crates = [("a", 10, "n1", 0.1), ("b", 10, "n1", 0.5), ("c", 17, "n2", 0.1), ("d", 17, "n2", 0.5)]
-    assert plan_pickups(crates, 0) == []
-    assert plan_pickups(crates, 20) == [("d", 17, 17, "n2"), ("c", 3, 17, "n2")]  # fullest stop first, top crate first, last one partial
-    assert plan_pickups(crates, 40) == [("d", 17, 17, "n2"), ("c", 17, 17, "n2"), ("b", 6, 10, "n1")]
-    assert [t[0] for t in plan_pickups(crates, 999)] == ["d", "c", "b", "a"]  # asking for more than exists: everything, no error
-    assert plan_pickups([], 5) == []
+    crates = [("a", 10, "n1", 0.1), ("b", 10, "n1", 0.5), ("c", 10, "n2", 0.1), ("d", 10, "n2", 0.5), ("e", 10, "n2", 0.9)]
+    assert plan_pickups(crates, 0, 10) == []
+    assert plan_pickups(crates, 25, 10) == [("e", 10, 10, "n2"), ("d", 10, 10, "n2"), ("c", 5, 10, "n2")]  # fullest stop first, top crate first, last one partial
+    assert [t[0] for t in plan_pickups(crates, 999, 10)] == ["e", "d", "c", "b", "a"]  # asking for more than exists: everything, no error
+    opened = crates + [("p", 4, "n1", 0.9)]
+    assert plan_pickups(opened, 12, 10) == [("p", 4, 4, "n1"), ("e", 8, 10, "n2")]  # an opened crate is used up first
+    assert plan_pickups([], 5, 10) == []
+    assert crate_sizes(25, 10) == [10, 10, 5] and crate_sizes(20, 10) == [10, 10] and crate_sizes(0, 10) == []
     print("sim_plan ok")

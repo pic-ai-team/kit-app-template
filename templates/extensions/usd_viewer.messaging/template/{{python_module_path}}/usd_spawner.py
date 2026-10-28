@@ -198,17 +198,15 @@ class UsdSpawner(RestockMixin):
             if prim_path.startswith("/World/Robots"):
                 return
 
-            # 1. Check if prim has asset_key (added in _spawn_usd / _spawn_crate)
+            # 1. Check if prim has asset_key (added in _spawn_usd)
             asset_key = prim.GetCustomDataByKey("asset_key")
 
-            # Crates carry a crate tag + a location tag: "dock" | "normal" | "cooling" | "robot".
-            # Map to the backend vocabulary (store | warehouse | dock); "robot" cargo is transient
-            # and gets no inventory row (the crate is removed when it unloads to the store).
+            # Crates hold anonymous items (no SKU), so they have no inventory row; only shelf items are inventory.
             is_crate = str(_custom_data(prim, "crate")) == "true"
-            raw_location = str(_custom_data(prim, "location")) or ("store" if not is_crate else "dock")
-            if is_crate and raw_location == "robot":
+            if is_crate:
                 return
-            location = "dock" if raw_location == "dock" else ("warehouse" if raw_location in ("normal", "cooling") else "store")
+            raw_location = str(_custom_data(prim, "location")) or "store"
+            location = "dock" if raw_location == "dock" else ("warehouse" if raw_location == "normal" else "store")
 
             if not asset_key:
             # Fallback: Resolve asset_key from prim name (strip trailing _N suffix first)
@@ -243,39 +241,33 @@ class UsdSpawner(RestockMixin):
                 except Exception as exc:
                     carb.log_warn(f"[UsdSpawner] Stage scan: pos read failed for {prim_path}: {exc}")
 
-                # Crates carry an explicit unit_count (items inside this crate). For regular
-                # items, count visual units: some models pack multiple cans into one prim
+                # Count visual units: some models pack multiple cans into one prim
                 # where each can is a separate Mesh_N child under a Geometry scope.
                 # e.g. Pringles_Lobster has Geometry/Mesh, Mesh_01 … Mesh_07 = 8 cans.
-                crate_unit_count = prim.GetCustomDataByKey("unit_count")
-                if is_crate and crate_unit_count:
-                    unit_count = int(crate_unit_count)
-                else:
-                    unit_count = 1
-                    try:
-                        search_root = prim
-                        ref_child = prim.GetChild("Ref")
-                        if ref_child and ref_child.IsInstance():
-                            proto = ref_child.GetPrototype()
-                            if proto:
-                                search_root = proto
+                unit_count = 1
+                try:
+                    search_root = prim
+                    ref_child = prim.GetChild("Ref")
+                    if ref_child and ref_child.IsInstance():
+                        proto = ref_child.GetPrototype()
+                        if proto:
+                            search_root = proto
 
-                        def _find_geometry_and_count(node):
-                            nonlocal unit_count
-                            for ch in node.GetChildren():
-                                if ch.GetName().lower() == "geometry":
-                                    mesh_children = [m for m in ch.GetChildren() if m.GetName().startswith("Mesh")]
-                                    if len(mesh_children) > 1:
-                                        unit_count = len(mesh_children)
-                                    return True
-                                if _find_geometry_and_count(ch):
-                                    return True
-                            return False
+                    def _find_geometry_and_count(node):
+                        nonlocal unit_count
+                        for ch in node.GetChildren():
+                            if ch.GetName().lower() == "geometry":
+                                mesh_children = [m for m in ch.GetChildren() if m.GetName().startswith("Mesh")]
+                                if len(mesh_children) > 1:
+                                    unit_count = len(mesh_children)
+                                return True
+                            if _find_geometry_and_count(ch):
+                                return True
+                        return False
 
-                        _find_geometry_and_count(search_root)
-                    except Exception:
-                        pass
-
+                    _find_geometry_and_count(search_root)
+                except Exception:
+                    pass
 
                 inventory[prim_path] = {
                     "asset_key":   asset_key,
@@ -675,12 +667,10 @@ class UsdSpawner(RestockMixin):
     #
     # A crate is a programmatic UsdGeom.Cube prim that lives under CRATE_ROOT with a
     # STABLE path for its whole lifetime. Its position + `location` custom data
-    # ("dock" | "normal" | "cooling" | "robot") describe where it physically is. Moving it
-    # (pickup / dropoff / load) only changes the translate op + the location tag, and the
-    # backend row (keyed by prim path) is upserted via _inventory_add, so no DB row churn.
-    # The backend tracks *items*, not crates — each crate prim represents unit_count items of
-    # one asset_key. The stage scan (_scan_stage_to_inventory) reads these tags back so the
-    # backend's item twin stays in sync.
+    # ("dock" | "normal" | "robot") describe where it physically is. Moving it
+    # (pickup / dropoff / load) only changes the translate op + the location tag.
+    # The backend tracks *items*, not crates — a crate prim is a visual holding unit_count anonymous items
+    # (no SKU), at most crate_packing() of them. The stage scan ignores crates.
     # ------------------------------------------------------------------
 
     def _ensure_warehouse_group(self) -> None:
@@ -721,9 +711,9 @@ class UsdSpawner(RestockMixin):
                 return s
         return None
 
-    def _make_crate_prim(self, asset_key: str, unit_count: int, location: str, pos: list,
+    def _make_crate_prim(self, unit_count: int, location: str, pos: list,
                          parent: str = CRATE_ROOT, yaw: float | None = None) -> str:
-        """Define a crate at `pos` (local to `parent`) tagged with asset/unit_count/location. Returns prim path.
+        """Define a crate at `pos` (local to `parent`) tagged with unit_count/location. Returns prim path.
 
         Spawns `warehouse_crate_usd_file` (resolved under usd_base) as an instanced reference —
         same pattern as _spawn_usd: outer Xform owns the translate, a /Ref child holds the
@@ -731,7 +721,7 @@ class UsdSpawner(RestockMixin):
         missing, so a bad config never blocks a run."""
         stage = omni.usd.get_context().get_stage()
         self._ensure_warehouse_group()
-        prim_name = f"Crate_{asset_key}_{int(time.time() * 1000)}"
+        prim_name = f"Crate_{int(time.time() * 1000)}"
         prim_path = f"{parent}/{prim_name}"
         # Guarantee uniqueness if a burst spawn happened within the same millisecond.
         counter = 1
@@ -752,7 +742,6 @@ class UsdSpawner(RestockMixin):
             cube.CreateDisplayColorAttr([Gf.Vec3f(0.6, 0.45, 0.25)])  # cardboard brown
             cube_scale = True
         prim = stage.GetPrimAtPath(prim_path)
-        prim.SetCustomDataByKey("asset_key", asset_key)
         prim.SetCustomDataByKey("unit_count", unit_count)
         prim.SetCustomDataByKey("location", location)
         prim.SetCustomDataByKey("crate", "true")
@@ -787,7 +776,6 @@ class UsdSpawner(RestockMixin):
             carb.log_warn(f"[UsdSpawner] Pickup: cargo mount prim not found: {CARGO_MOUNT_PRIM}")
             return None
         cargo = {
-            "asset_key": str(_custom_data(crate, "asset_key")),
             "units": int(crate.GetCustomDataByKey("unit_count") or 1),
             "location": str(_custom_data(crate, "location")),
             "pos": self._crate_pos(crate_prim_path) or [0.0, 0.0, 0.0],
@@ -808,7 +796,7 @@ class UsdSpawner(RestockMixin):
                 op = _translate_op(UsdGeom.Xformable(c))
                 if op:
                     op.Set(Gf.Vec3d(cargo["pos"][0], cargo["pos"][1], z_slot))
-        path = self._make_crate_prim(cargo["asset_key"], cargo["units"], "robot", CARGO_MOUNT_TRANSLATE,
+        path = self._make_crate_prim(cargo["units"], "robot", CARGO_MOUNT_TRANSLATE,
                                      parent=CARGO_MOUNT_PRIM, yaw=CARGO_MOUNT_YAW)
         _warehouse_cargo[path] = cargo
         return path
@@ -826,9 +814,9 @@ class UsdSpawner(RestockMixin):
         if _round_slot_position(pos) in self._occupied_positions(location):
             pos = self._next_free_slot(location)
         if pos is None:
-            carb.log_warn(f"[UsdSpawner] No free crate slot at '{location}' to put {cargo['asset_key']} down")
+            carb.log_warn(f"[UsdSpawner] No free crate slot at '{location}' to put a crate down")
             return False
-        self._make_crate_prim(cargo["asset_key"], cargo["units"] if units is None else units, location, pos)
+        self._make_crate_prim(cargo["units"] if units is None else units, location, pos)
         return True
 
     def _return_all_cargo(self) -> int:
@@ -846,26 +834,23 @@ class UsdSpawner(RestockMixin):
         except Exception:
             return None
 
-    def _crates_of(self, location: str, asset_key: str) -> list:
-        """[(prim_path, units, stop, z)] of one SKU's crates at `location` (not those riding the robot)."""
+    def _crates_of(self, location: str) -> list:
+        """[(prim_path, units, stop, z)] of the crates at `location` (not those riding the robot)."""
         out = []
         for c in self._crate_prims(location):
-            if str(_custom_data(c, "asset_key")) != asset_key:
-                continue
             path = str(c.GetPath())
             pos = self._crate_pos(path) or [0.0, 0.0, 0.0]
             out.append((path, int(c.GetCustomDataByKey("unit_count") or 1), slot_stop(location, pos), pos[2]))
         return out
 
     def _crate_index(self) -> dict:
-        """{(location, asset_key): [(prim_path, unit_count)]} for crates not riding on the robot."""
+        """{location: [(prim_path, unit_count)]} for crates not riding on the robot."""
         out: dict = {}
         for c in self._crate_prims():
             loc = str(_custom_data(c, "location"))
             if loc == "robot":
                 continue
-            key = (loc, str(_custom_data(c, "asset_key")))
-            out.setdefault(key, []).append((str(c.GetPath()), int(c.GetCustomDataByKey("unit_count") or 1)))
+            out.setdefault(loc, []).append((str(c.GetPath()), int(c.GetCustomDataByKey("unit_count") or 1)))
         return out
 
     def _crate_z(self, prim_path: str) -> float:
@@ -874,13 +859,13 @@ class UsdSpawner(RestockMixin):
         pos = self._crate_pos(prim_path)
         return pos[2] if pos else 0.0
 
-    def _spawn_crate(self, location: str, asset_key: str, units: int) -> str | None:
+    def _spawn_crate(self, location: str, units: int) -> str | None:
         """One crate (visual only) in the next free slot of `location`; None if that area is full."""
         slot = self._next_free_slot(location)
         if slot is None:
-            carb.log_warn(f"[UsdSpawner] No free crate slot at '{location}' for {asset_key}")
+            carb.log_warn(f"[UsdSpawner] No free crate slot at '{location}'")
             return None
-        return self._make_crate_prim(asset_key, units, location, slot)
+        return self._make_crate_prim(units, location, slot)
 
     def _remove_crate(self, prim_path: str) -> None:
         omni.usd.get_context().get_stage().RemovePrim(prim_path)
