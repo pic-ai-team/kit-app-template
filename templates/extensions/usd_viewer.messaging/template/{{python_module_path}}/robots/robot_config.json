@@ -16,8 +16,8 @@
     "ridgeback_franka": {
         "robot_name": "Warehouse Robot",
         "robot_id": "warehouse_robot",
-        "robot_prim_name": "ridgeback_franka",
-        "robot_prim_path": "/World/Robots/ridgeback_franka",
+        "robot_prim_name": "solomon_amr",
+        "robot_prim_path": "/World/Robots/solomon_amr",
         "enabled": true,
         "robot_radius": 0.5,
         "robot_stream_width": 300,

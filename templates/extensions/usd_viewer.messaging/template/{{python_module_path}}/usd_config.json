@@ -19,9 +19,9 @@
     "dock": 90,
     "normal": 90
   },
-  "warehouse_robot_prim_path": "/World/Robots/ridgeback_franka",
+  "warehouse_robot_prim_path": "/World/Robots/solomon_amr",
   "_cargo_mount_comment": "Where a carried crate sits: the crate prim is reparented under `prim` with this local translate (m) and yaw (deg about z).",
-  "warehouse_robot_cargo_mount": {"prim": "/World/Robots/ridgeback_franka/base_link", "translate": [-0.1284, 0.0, 0.31104], "yaw": 90},
+  "warehouse_robot_cargo_mount": {"prim": "/World/Robots/solomon_amr", "translate": [0.1, -0.02, 0.93], "yaw": 0},
   "warehouse_crate_usd_file": "container.usdz",
   "warehouse_customer_usd_files": ["customer_male1.usdz", "customer_male2.usdz", "customer_male3.usdz", "customer_male4.usdz", "customer_female1.usdz", "customer_female2.usdz"],
   "warehouse_crate_slots": {
